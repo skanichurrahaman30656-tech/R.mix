@@ -1,7 +1,6 @@
 "use client";
 import dynamic from "next/dynamic";
 import { ReelCardItem } from './reels/ReelCardItem';
-import AdUnit from './shared/AdUnit';
 import Image from "next/image";
 import { VideoPlayer } from "./shared/VideoPlayer";
 import { MainMenuPanel } from "./shared/MainMenuPanel";
@@ -69,6 +68,16 @@ export default function MainDashboardClient({
   const [notificationsList, setNotificationsList] = useState<any[]>([]);
   const [messagesList, setMessagesList] = useState<any[]>([]);
   const [apiRestrictionError, setApiRestrictionError] = useState<string | null>(null);
+  const isFetchingPostsRef = useRef(false);
+  const isFetchingSuggestedRef = useRef(false);
+  const lastFetchedUserIdRef = useRef<string | null | undefined>(undefined);
+  const isQuotaRestricted = (err: any) =>
+    Boolean(
+      err?.message?.includes('exceed_cached_egress_quota') ||
+      err?.code === '402' ||
+      err?.status === 402 ||
+      err?.message?.includes('restricted')
+    );
   
   const [user, setUser] = useState<any>(null);
   const [dashboardStats, setDashboardStats] = useState({
@@ -348,6 +357,10 @@ export default function MainDashboardClient({
 
       let profileData = data;
       if (error || !profileData) {
+        if (isQuotaRestricted(error)) {
+          setApiRestrictionError(error?.message || 'Service restricted due to egress quota.');
+          return;
+        }
         console.warn("Primary profile posts query failed; using safe core-post fallback.", error);
         const { data: fallbackData } = await supabase
           .from('posts')
@@ -623,15 +636,27 @@ export default function MainDashboardClient({
   };
 
   const fetchSuggestedUsers = async (userId?: string) => {
-    let query = supabase.from('profiles').select('*');
-    if (userId) {
-      query = query.neq('id', userId);
-    }
-    const { data, error } = await query.limit(6);
+    if (isFetchingSuggestedRef.current) return;
+    isFetchingSuggestedRef.current = true;
+    try {
+      let query = supabase.from('profiles').select('id, username, full_name, avatar_url');
+      if (userId) {
+        query = query.neq('id', userId);
+      }
+      const { data, error } = await query.limit(6);
 
-    if (error) console.warn('Error fetching suggested users:', error);
-    if (data) {
-      setSuggestedUsers(data);
+      if (error) {
+        if (isQuotaRestricted(error)) {
+          setApiRestrictionError(error.message);
+        } else {
+          console.warn('Error fetching suggested users:', error);
+        }
+      }
+      if (data) {
+        setSuggestedUsers(data);
+      }
+    } finally {
+      isFetchingSuggestedRef.current = false;
     }
   };
 
@@ -743,6 +768,8 @@ export default function MainDashboardClient({
   };
   
   const fetchPosts = async (userId?: string, pageIndex = pageRef.current, isLoadMore = false, forceRefresh = false, invocationReason = 'unspecified') => {
+    if (isFetchingPostsRef.current && !forceRefresh) return;
+    isFetchingPostsRef.current = true;
     const invId = Math.random().toString(36).substring(2, 8);
     // DIAGNOSTIC (CHECKPOINT A): fetchPosts entry
     console.log(`[FEED_DIAG][ENTRY] invId=${invId} reason=${invocationReason} hasUserId=${Boolean(userId)} isLoadMore=${isLoadMore} pageIndex=${pageIndex}`);
@@ -756,56 +783,67 @@ export default function MainDashboardClient({
 
     let postsData: any[] | null = null;
 
-    // Primary Query: Full post query with nested metrics and views
-    const { data, error } = await supabase
-      .from('posts')
-      .select(`
-        *,
-        profiles:user_id ( id, username, full_name, avatar_url ),
-        likes ( user_id ),
-        comments ( id, content, created_at, profiles:user_id ( id, username, avatar_url ) ),
-        saved_posts ( user_id ),
-        post_metrics ( view_count, reach_count ),
-        post_views ( id, viewer_id )
-      `)
-      .order('created_at', { ascending: false })
-      .range(from, to);
-
-    // DIAGNOSTIC (CHECKPOINT B): Supabase primary query resolved
-    console.log(`[FEED_DIAG][QUERY_RESOLVED] invId=${invId} primaryError=${Boolean(error)} rowCount=${data ? data.length : 0} errorMsg=${error ? (error.message || String(error)) : 'none'}`);
-
-    if (error || !data) {
-      console.warn("Primary post query failed; using safe core-post fallback.", error);
-      if (error?.message?.includes('exceed_cached_egress_quota') || error?.code === '402' || error?.message?.includes('restricted')) {
-        setApiRestrictionError(error.message);
-      }
-
-      // Safe core fallback query independent of analytics/view metrics
-      const { data: fallbackData, error: fallbackError } = await supabase
+    try {
+      // Primary Query: Full post query with nested metrics and views
+      const { data, error } = await supabase
         .from('posts')
         .select(`
           *,
           profiles:user_id ( id, username, full_name, avatar_url ),
           likes ( user_id ),
           comments ( id, content, created_at, profiles:user_id ( id, username, avatar_url ) ),
-          saved_posts ( user_id )
+          saved_posts ( user_id ),
+          post_metrics ( view_count, reach_count ),
+          post_views ( id, viewer_id )
         `)
         .order('created_at', { ascending: false })
         .range(from, to);
 
-      // DIAGNOSTIC (CHECKPOINT B): Fallback query resolved
-      console.log(`[FEED_DIAG][FALLBACK_RESOLVED] invId=${invId} fallbackError=${Boolean(fallbackError)} rowCount=${fallbackData ? fallbackData.length : 0} errorMsg=${fallbackError ? (fallbackError.message || String(fallbackError)) : 'none'}`);
+      // DIAGNOSTIC (CHECKPOINT B): Supabase primary query resolved
+      console.log(`[FEED_DIAG][QUERY_RESOLVED] invId=${invId} primaryError=${Boolean(error)} rowCount=${data ? data.length : 0} errorMsg=${error ? (error.message || String(error)) : 'none'}`);
 
-      if (fallbackError) {
-        console.error("Fallback post query error:", fallbackError);
-      } else if (fallbackData) {
-        postsData = fallbackData;
+      if (error || !data) {
+        if (isQuotaRestricted(error)) {
+          setApiRestrictionError(error?.message || 'Service restricted due to egress quota.');
+          setHasMorePosts(false);
+          setLoading(false);
+          setIsLoadingMore(false);
+          return;
+        }
+
+        console.warn("Primary post query failed; using safe core-post fallback.", error);
+
+        // Safe core fallback query independent of analytics/view metrics
+        const { data: fallbackData, error: fallbackError } = await supabase
+          .from('posts')
+          .select(`
+            *,
+            profiles:user_id ( id, username, full_name, avatar_url ),
+            likes ( user_id ),
+            comments ( id, content, created_at, profiles:user_id ( id, username, avatar_url ) ),
+            saved_posts ( user_id )
+          `)
+          .order('created_at', { ascending: false })
+          .range(from, to);
+
+        // DIAGNOSTIC (CHECKPOINT B): Fallback query resolved
+        console.log(`[FEED_DIAG][FALLBACK_RESOLVED] invId=${invId} fallbackError=${Boolean(fallbackError)} rowCount=${fallbackData ? fallbackData.length : 0} errorMsg=${fallbackError ? (fallbackError.message || String(fallbackError)) : 'none'}`);
+
+        if (fallbackError) {
+          if (isQuotaRestricted(fallbackError)) {
+            setApiRestrictionError(fallbackError.message);
+            setHasMorePosts(false);
+          } else {
+            console.error("Fallback post query error:", fallbackError);
+          }
+        } else if (fallbackData) {
+          postsData = fallbackData;
+          setApiRestrictionError(null);
+        }
+      } else {
+        postsData = data;
         setApiRestrictionError(null);
       }
-    } else {
-      postsData = data;
-      setApiRestrictionError(null);
-    }
 
     if (postsData) {
       // DIAGNOSTIC (CHECKPOINT C): Before postsData.map
@@ -916,6 +954,9 @@ export default function MainDashboardClient({
       setLoading(false);
       setIsLoadingMore(false);
     }
+    } finally {
+      isFetchingPostsRef.current = false;
+    }
   };
 
   useEffect(() => {
@@ -924,6 +965,7 @@ export default function MainDashboardClient({
       const currentUser = session?.user ?? null;
       setUser(currentUser);
       
+      lastFetchedUserIdRef.current = null;
       if (!currentUser) {
         fetchPosts(undefined, undefined, false, false, 'checkUser_unauthenticated');
         fetchStories();
@@ -932,14 +974,15 @@ export default function MainDashboardClient({
       }
 
       const uid = currentUser.id;
+      lastFetchedUserIdRef.current = uid;
 
-      const { data } = await supabase
+      const { data, error: profError } = await supabase
         .from('profiles')
         .select('*')
         .eq('id', uid)
         .single();
         
-      if (!data && currentUser) {
+      if (!data && !profError && currentUser) {
         const newProfile = {
           id: uid,
           full_name: currentUser.user_metadata?.full_name || 'Member',
@@ -969,9 +1012,12 @@ export default function MainDashboardClient({
 
     const { data: { subscription } } = supabase.auth.onAuthStateChange(
       (_event, session) => {
-        if (_event === 'INITIAL_SESSION') return;
+        if (_event === 'INITIAL_SESSION' || _event === 'TOKEN_REFRESHED') return;
         const currentUser = session?.user ?? null;
+        const nextUid = currentUser?.id ?? null;
         setUser(currentUser);
+        if (lastFetchedUserIdRef.current === nextUid) return;
+        lastFetchedUserIdRef.current = nextUid;
         if (currentUser) {
           supabase
             .from('profiles')
@@ -979,7 +1025,7 @@ export default function MainDashboardClient({
             .eq('id', currentUser.id)
             .single()
             .then(({ data }) => setProfile(data));
-          fetchPosts(currentUser.id, undefined, false, false, `onAuthStateChange_${_event}`);
+          fetchPosts(currentUser.id, undefined, false, true, `onAuthStateChange_${_event}`);
           fetchDashboardStats(currentUser.id);
           fetchFollowData(currentUser.id);
           fetchSuggestedUsers(currentUser.id);
@@ -988,7 +1034,7 @@ export default function MainDashboardClient({
         } else {
           setProfile(null);
           setViewingProfileUser(null);
-          fetchPosts(undefined, undefined, false, false, `onAuthStateChange_${_event}_signedOut`);
+          fetchPosts(undefined, undefined, false, true, `onAuthStateChange_${_event}_signedOut`);
           fetchStories();
           fetchSuggestedUsers();
         }
@@ -1556,14 +1602,25 @@ export default function MainDashboardClient({
         {apiRestrictionError && (
           <div className="mx-4 mb-4 p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs flex items-start gap-3 shadow-lg">
             <AlertCircle className="w-5 h-5 text-amber-400 flex-shrink-0 mt-0.5" />
-            <div className="space-y-1">
+            <div className="space-y-2 flex-1">
               <div className="font-bold text-amber-300 text-sm">Database Bandwidth Quota Notice</div>
               <p className="text-zinc-300 leading-relaxed text-xs">
                 Supabase reported: <code className="text-amber-300 font-mono text-[11px] bg-black/40 px-1 py-0.5 rounded">{apiRestrictionError}</code>
               </p>
               <p className="text-zinc-400 text-[11px] leading-relaxed">
-                All user posts, videos, and profile accounts remain safely stored and preserved in your database. To restore live API queries, visit your <strong>Supabase Dashboard → Settings → Usage / Billing</strong> to remove spend caps or reset your bandwidth quota.
+                All user posts, videos, and profile accounts remain safely stored and preserved in your database. To restore live API queries, visit your <strong>Supabase Dashboard → Settings → Usage / Billing</strong> to remove spend caps or reset your cached egress quota.
               </p>
+              <button
+                onClick={() => {
+                  setApiRestrictionError(null);
+                  setHasMorePosts(true);
+                  fetchPosts(user?.id, 0, false, true, 'manual_retry');
+                  fetchSuggestedUsers(user?.id);
+                }}
+                className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 font-semibold text-xs transition-colors"
+              >
+                Retry Connection
+              </button>
             </div>
           </div>
         )}
@@ -2089,11 +2146,7 @@ export default function MainDashboardClient({
         )}
       
       </main>
-        <aside className="hidden xl:block flex-1 pl-8 pt-6 relative">
-          <div className="sticky top-20 max-w-[300px]">
-            <AdUnit format="rectangle" layoutKey="-gw-1+2a-9x+5c" />
-          </div>
-        </aside>
+        <div className="hidden xl:block flex-1" />
       </div>
 
       {/* Bottom Navigation */}
@@ -3086,14 +3139,23 @@ export default function MainDashboardClient({
           onOpenCamera={() => setShowCameraStudio(true)}
           onPostCreated={(newPost) => {
             if (newPost) {
+              let firstMedia = newPost.media_url;
+              if (typeof newPost.media_url === 'string' && newPost.media_url.startsWith('[')) {
+                try {
+                  const parsed = JSON.parse(newPost.media_url);
+                  firstMedia = Array.isArray(parsed) ? parsed[0] : parsed;
+                } catch {}
+              }
+              const isVideo = newPost.type === 'video' || newPost.type === 'reel';
               const formattedNewPost = {
                 id: newPost.id,
                 author: newPost.profiles?.username || newPost.profiles?.full_name || `user_${(newPost.user_id || "").substring(0, 8)}`,
                 handle: `@${newPost.profiles?.username || 'user'}`,
                 avatar: newPost.profiles?.avatar_url || 'https://www.gravatar.com/avatar/?d=mp',
-                image: (typeof newPost.media_url === 'string' && newPost.media_url.startsWith('[')) ? JSON.parse(newPost.media_url)[0] : newPost.media_url,
-                video_url: newPost.video_url,
+                image: isVideo ? (newPost.image_url || firstMedia) : firstMedia,
+                video_url: isVideo ? (newPost.video_url || firstMedia) : newPost.video_url,
                 media_url: newPost.media_url,
+                media_urls: firstMedia ? [firstMedia] : [],
                 image_url: newPost.image_url,
                 audio_url: newPost.audio_url,
                 type: newPost.type,
@@ -3110,6 +3172,7 @@ export default function MainDashboardClient({
                 created_at: newPost.created_at
               };
               setPosts(prev => [formattedNewPost, ...prev]);
+              setProfilePosts(prev => [formattedNewPost, ...prev]);
             }
           }}
         />
@@ -3224,14 +3287,6 @@ export default function MainDashboardClient({
                         <span className="flex items-center gap-1"><MessageCircle className="w-4 h-4 text-indigo-400" /> {reel.commentsCount || 0} comments</span>
                       </div>
                     </div>
-
-                    {/* Automatically insert one advertisement after every 3 reels */}
-                    {(idx + 1) % 3 === 0 && (
-                      <div className="p-4 bg-zinc-950 border border-zinc-900 rounded-2xl my-4 text-center">
-                        <span className="text-[10px] text-zinc-500 uppercase tracking-widest block mb-2">Advertisement</span>
-                        <AdUnit format="fluid" layoutKey="-gw-1+2a-9x+5c" />
-                      </div>
-                    )}
                   </div>
                 );
               });

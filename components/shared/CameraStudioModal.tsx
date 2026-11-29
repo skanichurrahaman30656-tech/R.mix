@@ -6,7 +6,7 @@ import {
   X, Camera, Video, Film, Music, Volume2, VolumeX, RotateCcw, 
   FlipHorizontal, Zap, ZapOff, Play, Pause, Check, Loader2, 
   Upload, Sparkles, Sliders, AlertCircle, ArrowLeft, RefreshCw,
-  FileAudio
+  FileAudio, Wand2
 } from "lucide-react";
 import { supabase, supabaseUrl, supabaseAnonKey } from "@/lib/supabase";
 import { 
@@ -26,6 +26,24 @@ interface CameraStudioModalProps {
 
 type StudioMode = 'photo' | 'video' | 'reel';
 type StudioStep = 'capture' | 'review' | 'publish';
+
+interface CameraFilterOption {
+  id: string;
+  name: string;
+  css: string;
+  swatch: string;
+}
+
+const CAMERA_FILTERS: CameraFilterOption[] = [
+  { id: 'normal', name: 'Normal', css: 'none', swatch: 'from-zinc-500 to-zinc-700' },
+  { id: 'warm', name: 'Warm', css: 'sepia(0.28) saturate(1.4) brightness(1.05) contrast(1.05)', swatch: 'from-amber-400 to-orange-600' },
+  { id: 'vivid', name: 'Vivid', css: 'saturate(1.7) contrast(1.15) brightness(1.04)', swatch: 'from-pink-500 to-purple-600' },
+  { id: 'cool', name: 'Cool', css: 'hue-rotate(15deg) saturate(1.2) contrast(1.08) brightness(1.03)', swatch: 'from-cyan-400 to-blue-600' },
+  { id: 'vintage', name: 'Vintage', css: 'sepia(0.55) contrast(1.12) brightness(0.95) saturate(0.85)', swatch: 'from-yellow-600 to-amber-800' },
+  { id: 'bw', name: 'B&W', css: 'grayscale(1) contrast(1.3) brightness(0.98)', swatch: 'from-zinc-200 to-zinc-800' },
+  { id: 'dreamy', name: 'Soft', css: 'brightness(1.12) contrast(0.92) saturate(1.2)', swatch: 'from-rose-300 to-indigo-400' },
+  { id: 'cyber', name: 'Neon', css: 'contrast(1.25) saturate(1.75) hue-rotate(-18deg)', swatch: 'from-fuchsia-500 to-indigo-600' },
+];
 
 export default function CameraStudioModal({
   isOpen,
@@ -55,6 +73,12 @@ export default function CameraStudioModal({
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
   const recordingTimerRef = useRef<NodeJS.Timeout | null>(null);
+
+  // Filter state
+  const [activeFilter, setActiveFilter] = useState<CameraFilterOption>(CAMERA_FILTERS[0]);
+  const [showFilterBar, setShowFilterBar] = useState(true);
+  const filterRafRef = useRef<number | null>(null);
+  const filterCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   // Captured media
   const [capturedFile, setCapturedFile] = useState<File | null>(null);
@@ -269,12 +293,18 @@ export default function CameraStudioModal({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    ctx.save();
+    if (activeFilter.css !== 'none' && 'filter' in ctx) {
+      ctx.filter = activeFilter.css;
+    }
+
     // If front camera, flip horizontally for natural mirror feel
     if (facingMode === 'user') {
       ctx.translate(canvas.width, 0);
       ctx.scale(-1, 1);
     }
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    ctx.restore();
 
     canvas.toBlob((blob) => {
       if (!blob || blob.size === 0) return;
@@ -289,14 +319,22 @@ export default function CameraStudioModal({
   };
 
   // Helper to get best supported video recording MIME type
-  const getSupportedVideoMimeType = () => {
-    const candidates = [
-      'video/webm;codecs=vp8,opus',
-      'video/webm;codecs=vp9,opus',
-      'video/webm',
-      'video/mp4;codecs=avc1,mp4a.40.2',
-      'video/mp4',
-    ];
+  const getSupportedVideoMimeType = (hasAudio = true) => {
+    const candidates = hasAudio
+      ? [
+          'video/webm;codecs=vp8,opus',
+          'video/webm;codecs=vp9,opus',
+          'video/webm',
+          'video/mp4;codecs=avc1,mp4a.40.2',
+          'video/mp4',
+        ]
+      : [
+          'video/webm;codecs=vp8',
+          'video/webm;codecs=vp9',
+          'video/webm',
+          'video/mp4;codecs=avc1',
+          'video/mp4',
+        ];
     for (const c of candidates) {
       if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(c)) {
         return c;
@@ -305,21 +343,93 @@ export default function CameraStudioModal({
     return '';
   };
 
+  // Stop any active filter rendering loop
+  const stopFilterLoop = () => {
+    if (filterRafRef.current !== null) {
+      cancelAnimationFrame(filterRafRef.current);
+      filterRafRef.current = null;
+    }
+  };
+
   // 2. Start Video Recording
   const startRecording = () => {
     const activeStream = streamRef.current || stream;
-    if (!activeStream) {
-      setCameraError("Camera stream not active. Please retry camera.");
+    if (!activeStream || !activeStream.getVideoTracks().some(t => t.readyState === 'live')) {
+      setCameraError("Camera video track is not active. Please retry camera.");
       return;
     }
     recordedChunksRef.current = [];
     setRecordingSeconds(0);
+    stopFilterLoop();
 
-    const selectedMime = getSupportedVideoMimeType();
-    const options: MediaRecorderOptions = selectedMime ? { mimeType: selectedMime } : {};
+    // Determine recording stream: bake active filter via canvas when a filter is selected
+    let recordStream: MediaStream = activeStream;
+    const videoEl = liveVideoRef.current;
+    const canCaptureCanvas =
+      activeFilter.css !== 'none' &&
+      videoEl &&
+      videoEl.videoWidth > 0 &&
+      videoEl.videoHeight > 0 &&
+      typeof (HTMLCanvasElement.prototype as any).captureStream === 'function';
+
+    if (canCaptureCanvas && videoEl) {
+      try {
+        const fCanvas = filterCanvasRef.current || document.createElement('canvas');
+        filterCanvasRef.current = fCanvas;
+        fCanvas.width = videoEl.videoWidth;
+        fCanvas.height = videoEl.videoHeight;
+        const fCtx = fCanvas.getContext('2d');
+
+        if (fCtx) {
+          const renderFilteredFrame = () => {
+            if (!liveVideoRef.current) return;
+            const v = liveVideoRef.current;
+            fCtx.save();
+            if ('filter' in fCtx) {
+              fCtx.filter = activeFilter.css;
+            }
+            if (facingMode === 'user') {
+              fCtx.translate(fCanvas.width, 0);
+              fCtx.scale(-1, 1);
+            }
+            fCtx.drawImage(v, 0, 0, fCanvas.width, fCanvas.height);
+            fCtx.restore();
+            filterRafRef.current = requestAnimationFrame(renderFilteredFrame);
+          };
+
+          renderFilteredFrame();
+          const canvasStream: MediaStream = (fCanvas as any).captureStream(30);
+          const canvasVideoTrack = canvasStream.getVideoTracks()[0];
+          if (canvasVideoTrack) {
+            const combined = new MediaStream();
+            combined.addTrack(canvasVideoTrack);
+            activeStream.getAudioTracks().forEach(track => combined.addTrack(track));
+            recordStream = combined;
+          } else {
+            stopFilterLoop();
+          }
+        }
+      } catch (filterErr) {
+        console.warn("Filter canvas capture fallback to raw camera stream:", filterErr);
+        stopFilterLoop();
+        recordStream = activeStream;
+      }
+    }
+
+    const selectedMime = getSupportedVideoMimeType(recordStream.getAudioTracks().length > 0);
 
     try {
-      const recorder = new MediaRecorder(activeStream, options);
+      let recorder: MediaRecorder;
+      try {
+        const options: MediaRecorderOptions = selectedMime
+          ? { mimeType: selectedMime, videoBitsPerSecond: 2_500_000 }
+          : { videoBitsPerSecond: 2_500_000 };
+        recorder = new MediaRecorder(recordStream, options);
+      } catch {
+        recorder = selectedMime
+          ? new MediaRecorder(recordStream, { mimeType: selectedMime })
+          : new MediaRecorder(recordStream);
+      }
       mediaRecorderRef.current = recorder;
 
       recorder.ondataavailable = (event) => {
@@ -329,8 +439,10 @@ export default function CameraStudioModal({
       };
 
       recorder.onstop = () => {
+        stopFilterLoop();
         const actualMime = recorder.mimeType || selectedMime || 'video/webm';
-        const isMp4 = actualMime.includes('mp4');
+        const isMp4 = actualMime.toLowerCase().includes('mp4');
+        // Always enforce a video MIME type (never audio/*)
         const cleanType = isMp4 ? 'video/mp4' : 'video/webm';
         const outputBlob = new Blob(recordedChunksRef.current, { type: cleanType });
 
@@ -370,6 +482,7 @@ export default function CameraStudioModal({
         });
       }, 1000);
     } catch (err: any) {
+      stopFilterLoop();
       console.warn("Failed to start MediaRecorder:", err);
       setCameraError(`Could not record video: ${err.message || 'MediaRecorder unsupported'}`);
     }
@@ -390,11 +503,13 @@ export default function CameraStudioModal({
       }
       mediaRecorderRef.current.stop();
     }
+    stopFilterLoop();
     setIsRecording(false);
   };
 
   // Retake Media
   const handleRetake = () => {
+    stopFilterLoop();
     if (capturedBlobUrl) {
       URL.revokeObjectURL(capturedBlobUrl);
     }
@@ -551,6 +666,7 @@ export default function CameraStudioModal({
       if (capturedType === 'video' && selectedMusic) {
         setPublishStatus("Mixing video & music at adjusted volumes...");
         setPublishProgress(15);
+        let didMixAudio = false;
 
         // Attempt stream mixing if supported
         if (isStreamMixingSupported()) {
@@ -562,53 +678,67 @@ export default function CameraStudioModal({
                 originalVolume: isOriginalMuted ? 0 : originalVolume,
                 musicVolume,
                 musicStartTime,
+                fallbackDuration: recordingSeconds || 10,
                 onProgress: (status) => setPublishStatus(status),
               }
             );
 
-            if (mixResult && mixResult.mixedFile && mixResult.mixedFile.size > 0) {
+            if (
+              mixResult &&
+              mixResult.mixedFile &&
+              mixResult.mixedFile.size > 1024 &&
+              mixResult.mixedFile.type.startsWith('video/')
+            ) {
               finalMediaFile = mixResult.mixedFile;
-              setPublishStatus("Audio mixed successfully!");
+              didMixAudio = true;
+              setPublishStatus("Audio mixed into video successfully!");
             } else {
-              console.warn("Mix returned empty file, preserving original recorded video");
+              console.warn("Mix returned empty or non-video file, preserving original recorded video");
             }
           } catch (e) {
             console.warn("Client-side mixing bypassed, fallback to audio metadata:", e);
           }
         }
 
-        // Upload audio track as metadata/soundtrack
-        setPublishStatus("Uploading background music track...");
-        const audioUploadBlob = selectedMusic.blob || (userCustomAudioFile || null);
-        if (audioUploadBlob && audioUploadBlob.size > 0) {
-          const audioFileName = `audio-${Date.now()}-${Math.random().toString(36).substring(7)}.wav`;
-          const uploadedAudioUrl = await uploadToStorage(
-            audioUploadBlob,
-            audioFileName,
-            'audio/wav'
-          );
-          finalAudioUrl = uploadedAudioUrl;
+        // Only upload separate audio_url fallback when browser stream mixing was unavailable/bypassed
+        if (!didMixAudio) {
+          setPublishStatus("Attaching background music track...");
+          const audioUploadBlob = selectedMusic.blob || (userCustomAudioFile || null);
+          if (audioUploadBlob && audioUploadBlob.size > 0) {
+            const audioMime = (audioUploadBlob.type || 'audio/wav').split(';')[0];
+            const audioExt = audioMime.includes('mpeg') || audioMime.includes('mp3') ? 'mp3' : (audioMime.includes('ogg') ? 'ogg' : 'wav');
+            const audioFileName = `audio-${Date.now()}-${Math.random().toString(36).substring(7)}.${audioExt}`;
+            const uploadedAudioUrl = await uploadToStorage(
+              audioUploadBlob,
+              audioFileName,
+              audioMime
+            );
+            finalAudioUrl = uploadedAudioUrl;
+          }
         }
       } else if (capturedType === 'image' && selectedMusic) {
         // Requirement 4: For photos, attach music track as post metadata. Do NOT treat photo as video.
         setPublishStatus("Attaching photo soundtrack...");
         const audioUploadBlob = selectedMusic.blob || (userCustomAudioFile || null);
         if (audioUploadBlob && audioUploadBlob.size > 0) {
-          const audioFileName = `photo-audio-${Date.now()}-${Math.random().toString(36).substring(7)}.wav`;
+          const audioMime = (audioUploadBlob.type || 'audio/wav').split(';')[0];
+          const audioExt = audioMime.includes('mpeg') || audioMime.includes('mp3') ? 'mp3' : (audioMime.includes('ogg') ? 'ogg' : 'wav');
+          const audioFileName = `photo-audio-${Date.now()}-${Math.random().toString(36).substring(7)}.${audioExt}`;
           const uploadedAudioUrl = await uploadToStorage(
             audioUploadBlob,
             audioFileName,
-            'audio/wav'
+            audioMime
           );
           finalAudioUrl = uploadedAudioUrl;
         }
       }
 
-      // 2. Upload Media File
+      // 2. Upload Media File — strictly enforce video MIME & extension when capturedType === 'video'
       setPublishStatus(`Uploading ${capturedType === 'image' ? 'photo' : (mode === 'reel' ? 'reel' : 'video')}...`);
-      const isMp4 = finalMediaFile.type.includes('mp4');
-      const ext = capturedType === 'image' ? 'jpg' : (isMp4 ? 'mp4' : 'webm');
-      const cleanContentType = capturedType === 'image' ? 'image/jpeg' : (isMp4 ? 'video/mp4' : 'video/webm');
+      const isVideoPost = capturedType === 'video';
+      const isMp4 = isVideoPost && finalMediaFile.type.toLowerCase().includes('mp4');
+      const ext = isVideoPost ? (isMp4 ? 'mp4' : 'webm') : 'jpg';
+      const cleanContentType = isVideoPost ? (isMp4 ? 'video/mp4' : 'video/webm') : 'image/jpeg';
       const mediaFileName = `${mode}-${Date.now()}-${Math.random().toString(36).substring(7)}.${ext}`;
 
       const mediaUrl = await uploadToStorage(
@@ -673,6 +803,7 @@ export default function CameraStudioModal({
 
   // Close modal and cleanup
   const handleClose = () => {
+    stopFilterLoop();
     stopCameraStream();
     if (recordingTimerRef.current) {
       clearInterval(recordingTimerRef.current);
@@ -684,6 +815,7 @@ export default function CameraStudioModal({
     setCapturedFile(null);
     setCapturedBlobUrl(null);
     setSelectedMusic(null);
+    setActiveFilter(CAMERA_FILTERS[0]);
     setCaption("");
     setHashtags("");
     setIsPublishing(false);
@@ -797,7 +929,8 @@ export default function CameraStudioModal({
                     onLoadedMetadata={() => {
                       liveVideoRef.current?.play().catch(() => {});
                     }}
-                    className={`w-full h-full object-cover ${facingMode === 'user' ? '-scale-x-100' : ''}`}
+                    style={{ filter: activeFilter.css }}
+                    className={`w-full h-full object-cover transition-[filter] duration-200 ${facingMode === 'user' ? '-scale-x-100' : ''}`}
                   />
 
                   {isInitializingCamera && (
@@ -816,7 +949,7 @@ export default function CameraStudioModal({
                 </div>
               )}
 
-              {/* Torch & Camera Switch Floating Controls */}
+              {/* Torch, Filter & Camera Switch Floating Controls */}
               {!cameraError && !isRecording && (
                 <div className="absolute top-4 right-4 flex flex-col gap-2 z-10">
                   {hasMultipleCameras && (
@@ -829,6 +962,18 @@ export default function CameraStudioModal({
                       <FlipHorizontal className="w-5 h-5" />
                     </button>
                   )}
+                  <button
+                    type="button"
+                    onClick={() => setShowFilterBar(prev => !prev)}
+                    className={`p-3 rounded-full backdrop-blur-md border shadow-lg active:scale-95 transition-all ${
+                      showFilterBar || activeFilter.id !== 'normal'
+                        ? 'bg-purple-600 text-white border-purple-400'
+                        : 'bg-black/60 hover:bg-black/80 text-white border-white/10'
+                    }`}
+                    title="Camera Filters"
+                  >
+                    <Wand2 className="w-5 h-5" />
+                  </button>
                   {torchSupported && (
                     <button
                       type="button"
@@ -857,7 +1002,43 @@ export default function CameraStudioModal({
             </div>
 
             {/* Bottom Controls Bar */}
-            <div className="p-4 bg-gradient-to-t from-black via-zinc-950/90 to-transparent space-y-4 z-20">
+            <div className="p-4 bg-gradient-to-t from-black via-zinc-950/90 to-transparent space-y-3 z-20">
+              {/* Camera Filter Selector Strip */}
+              {!isRecording && !cameraError && showFilterBar && (
+                <div className="flex items-center gap-2.5 overflow-x-auto no-scrollbar pb-1 px-1">
+                  {CAMERA_FILTERS.map((flt) => {
+                    const isSelected = activeFilter.id === flt.id;
+                    return (
+                      <button
+                        key={flt.id}
+                        type="button"
+                        onClick={() => setActiveFilter(flt)}
+                        className="flex flex-col items-center gap-1 shrink-0 group"
+                      >
+                        <div
+                          className={`w-11 h-11 rounded-full bg-gradient-to-tr ${flt.swatch} p-0.5 transition-all ${
+                            isSelected
+                              ? 'ring-2 ring-purple-400 scale-110 shadow-lg shadow-purple-500/30'
+                              : 'opacity-75 hover:opacity-100'
+                          }`}
+                        >
+                          <div className="w-full h-full rounded-full bg-black/20 flex items-center justify-center">
+                            {isSelected && <Check className="w-4 h-4 text-white drop-shadow" />}
+                          </div>
+                        </div>
+                        <span
+                          className={`text-[10px] font-bold tracking-tight ${
+                            isSelected ? 'text-purple-300' : 'text-zinc-400'
+                          }`}
+                        >
+                          {flt.name}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
               {/* Mode Selector (Photo, Video, Reel) */}
               {!isRecording && (
                 <div className="flex items-center justify-center gap-3">

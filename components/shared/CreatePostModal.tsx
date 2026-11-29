@@ -92,8 +92,9 @@ export default function CreatePostModal({
     // Validate type and size
     const validFiles: File[] = [];
     for (const file of selectedFiles) {
-      const isVideo = ['video/mp4', 'video/quicktime', 'video/webm'].includes(file.type);
-      const isImage = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(file.type);
+      const baseMime = (file.type || '').split(';')[0].toLowerCase();
+      const isVideo = baseMime.startsWith('video/') || /\.(mp4|mov|webm|m4v|mkv|3gp|ogg)$/i.test(file.name);
+      const isImage = baseMime.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif|heic)$/i.test(file.name);
 
       if (!isVideo && !isImage) {
         setError(`Unsupported file type: "${file.name}". Allowed types: JPG, PNG, WEBP, MP4, MOV, WEBM.`);
@@ -162,7 +163,8 @@ export default function CreatePostModal({
     file: File, 
     onProgress: (pct: number, loadedBytes: number, totalBytes: number) => void
   ): Promise<string> => {
-    const isVideo = file.type.startsWith("video/");
+    const baseContentType = (file.type || 'application/octet-stream').split(';')[0];
+    const isVideo = baseContentType.startsWith("video/") || /\.(mp4|mov|webm|m4v|mkv|3gp|ogg)$/i.test(file.name);
     const isLarge = file.size > 5 * 1024 * 1024; // 5MB threshold for Resumable TUS
 
     const currentSupabaseUrl = supabaseUrl;
@@ -172,7 +174,7 @@ export default function CreatePostModal({
     const { data: { session } } = await supabase.auth.getSession();
     const userToken = session?.access_token || supabaseKey;
 
-    const fileExt = file.name.split(".").pop();
+    const fileExt = file.name.split(".").pop() || (isVideo ? 'webm' : 'bin');
     const fileName = `${user.id}/${Date.now()}-${Math.random().toString(36).substring(7)}.${fileExt}`;
 
     if (isVideo && isLarge) {
@@ -197,7 +199,7 @@ export default function CreatePostModal({
           metadata: {
             bucketName: 'media',
             objectName: fileName,
-            contentType: file.type || 'application/octet-stream',
+            contentType: baseContentType,
           },
           chunkSize: 6 * 1024 * 1024, // 6MB sequential chunk size
           onError: (err) => {
@@ -305,7 +307,7 @@ export default function CreatePostModal({
           xhr.open('POST', uploadUrl, true);
           xhr.setRequestHeader('Authorization', `Bearer ${userToken}`);
           xhr.setRequestHeader('apikey', supabaseKey);
-          xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
+          xhr.setRequestHeader('Content-Type', baseContentType);
           xhr.send(file);
         } catch (err) {
           reject(err);
@@ -382,7 +384,7 @@ export default function CreatePostModal({
           
           mediaUrls.push(url);
 
-          if (currentFile.type.startsWith("video/")) {
+          if (currentFile.type.startsWith("video/") || /\.(mp4|mov|webm|m4v|mkv|3gp|ogg)$/i.test(currentFile.name)) {
             postType = initialMode === "reel" ? "reel" : "video";
           } else if (postType !== "video" && postType !== "reel") {
             postType = "image";

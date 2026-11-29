@@ -218,6 +218,7 @@ export async function mixVideoWithAudio(
     originalVolume: number; // 0 to 1
     musicVolume: number;    // 0 to 1
     musicStartTime?: number; // seconds
+    fallbackDuration?: number; // known duration in seconds if MediaRecorder blob reports Infinity
     onProgress?: (status: string) => void;
   }
 ): Promise<{ mixedBlob: Blob; mixedFile: File } | null> {
@@ -227,17 +228,26 @@ export async function mixVideoWithAudio(
     return null; // Fallback to storing audio_url
   }
 
-  const { originalVolume, musicVolume, musicStartTime = 0, onProgress } = options;
+  const { originalVolume, musicVolume, musicStartTime = 0, fallbackDuration, onProgress } = options;
 
-  return new Promise(async (resolve, reject) => {
+  return new Promise(async (resolve) => {
     let videoEl: HTMLVideoElement | null = null;
     let audioEl: HTMLAudioElement | null = null;
+    let canvasEl: HTMLCanvasElement | null = null;
     let audioCtx: AudioContext | null = null;
     let recorder: MediaRecorder | null = null;
+    let rafId: number | null = null;
+    let progressInterval: ReturnType<typeof setInterval> | null = null;
+    let safetyTimeout: ReturnType<typeof setTimeout> | null = null;
+    let objectVideoUrl: string | null = null;
+    let objectAudioUrl: string | null = null;
     const recordedChunks: Blob[] = [];
 
     const cleanup = () => {
       try {
+        if (rafId !== null) cancelAnimationFrame(rafId);
+        if (progressInterval) clearInterval(progressInterval);
+        if (safetyTimeout) clearTimeout(safetyTimeout);
         if (videoEl) {
           videoEl.pause();
           videoEl.src = '';
@@ -248,8 +258,13 @@ export async function mixVideoWithAudio(
           audioEl.src = '';
           audioEl.remove();
         }
+        if (canvasEl) {
+          canvasEl.remove();
+        }
+        if (objectVideoUrl) URL.revokeObjectURL(objectVideoUrl);
+        if (objectAudioUrl) URL.revokeObjectURL(objectAudioUrl);
         if (audioCtx && audioCtx.state !== 'closed') {
-          audioCtx.close();
+          audioCtx.close().catch(() => {});
         }
       } catch (e) {
         console.warn("Cleanup error:", e);
@@ -259,42 +274,81 @@ export async function mixVideoWithAudio(
     try {
       if (onProgress) onProgress("Preparing video and music streams...");
 
-      // 1. Create hidden video element
+      // 1. Create hidden video element (keep 2x2 non-zero size so browser decodes video frames)
       videoEl = document.createElement('video');
       videoEl.style.position = 'fixed';
-      videoEl.style.opacity = '0';
+      videoEl.style.top = '0';
+      videoEl.style.left = '0';
+      videoEl.style.width = '2px';
+      videoEl.style.height = '2px';
+      videoEl.style.opacity = '0.01';
       videoEl.style.pointerEvents = 'none';
       videoEl.style.zIndex = '-9999';
       videoEl.crossOrigin = 'anonymous';
       videoEl.playsInline = true;
-      videoEl.muted = false; // We connect to Web Audio API
+      videoEl.muted = false; // Connected to Web Audio API destination
       document.body.appendChild(videoEl);
 
-      const videoUrl = URL.createObjectURL(videoBlob);
-      videoEl.src = videoUrl;
+      objectVideoUrl = URL.createObjectURL(videoBlob);
+      videoEl.src = objectVideoUrl;
 
       // 2. Create audio element for music
       audioEl = document.createElement('audio');
       audioEl.crossOrigin = 'anonymous';
-      const audioUrl = typeof audioBlobOrUrl === 'string' 
-        ? audioBlobOrUrl 
-        : URL.createObjectURL(audioBlobOrUrl);
-      audioEl.src = audioUrl;
+      audioEl.loop = true;
+      if (typeof audioBlobOrUrl === 'string') {
+        audioEl.src = audioBlobOrUrl;
+      } else {
+        objectAudioUrl = URL.createObjectURL(audioBlobOrUrl);
+        audioEl.src = objectAudioUrl;
+      }
 
-      // Wait for both to be ready
+      // Wait for both media elements to load metadata/frames
       await Promise.all([
-        new Promise((res) => {
-          if (videoEl!.readyState >= 2) res(true);
-          else videoEl!.onloadeddata = () => res(true);
+        new Promise((res, rej) => {
+          const timeout = setTimeout(() => rej(new Error("Video load timeout")), 10000);
+          if (videoEl!.readyState >= 2) {
+            clearTimeout(timeout);
+            res(true);
+          } else {
+            videoEl!.onloadeddata = () => { clearTimeout(timeout); res(true); };
+            videoEl!.onerror = () => { clearTimeout(timeout); rej(new Error("Failed to load recorded video")); };
+          }
         }),
-        new Promise((res) => {
-          if (audioEl!.readyState >= 2) res(true);
-          else audioEl!.onloadeddata = () => res(true);
+        new Promise((res, rej) => {
+          const timeout = setTimeout(() => rej(new Error("Audio load timeout")), 10000);
+          if (audioEl!.readyState >= 2) {
+            clearTimeout(timeout);
+            res(true);
+          } else {
+            audioEl!.onloadeddata = () => { clearTimeout(timeout); res(true); };
+            audioEl!.onerror = () => { clearTimeout(timeout); rej(new Error("Failed to load background audio")); };
+          }
         })
       ]);
 
-      const videoDuration = videoEl.duration || 10;
-      audioEl.currentTime = Math.min(musicStartTime, Math.max(0, audioEl.duration - 0.5));
+      // Resolve finite video duration (Chrome MediaRecorder WebM blobs often report Infinity initially)
+      let videoDuration = videoEl.duration;
+      if (!Number.isFinite(videoDuration) || videoDuration <= 0) {
+        videoDuration = (fallbackDuration && fallbackDuration > 0) ? fallbackDuration : 15;
+      }
+      // Clamp safety timeout between 2s and 310s (never pass Infinity to setTimeout!)
+      const safeDurationSec = Math.min(310, Math.max(1, videoDuration));
+
+      if (Number.isFinite(audioEl.duration) && audioEl.duration > 0.5) {
+        audioEl.currentTime = Math.min(musicStartTime, Math.max(0, audioEl.duration - 0.5));
+      } else {
+        audioEl.currentTime = 0;
+      }
+
+      // Verify video has actual pixel dimensions
+      const vWidth = videoEl.videoWidth || 720;
+      const vHeight = videoEl.videoHeight || 1280;
+      if (vWidth <= 0 || vHeight <= 0) {
+        cleanup();
+        resolve(null);
+        return;
+      }
 
       // 3. Setup Web Audio API
       const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
@@ -306,9 +360,8 @@ export async function mixVideoWithAudio(
       const dest = audioCtx.createMediaStreamDestination();
 
       // Video audio source & gain
-      let videoSource: MediaElementAudioSourceNode | null = null;
       try {
-        videoSource = audioCtx.createMediaElementSource(videoEl);
+        const videoSource = audioCtx.createMediaElementSource(videoEl);
         const origGain = audioCtx.createGain();
         origGain.gain.value = Math.max(0, Math.min(1, originalVolume));
         videoSource.connect(origGain);
@@ -318,9 +371,8 @@ export async function mixVideoWithAudio(
       }
 
       // Music audio source & gain
-      let musicSource: MediaElementAudioSourceNode | null = null;
       try {
-        musicSource = audioCtx.createMediaElementSource(audioEl);
+        const musicSource = audioCtx.createMediaElementSource(audioEl);
         const musicGain = audioCtx.createGain();
         musicGain.gain.value = Math.max(0, Math.min(1, musicVolume));
         musicSource.connect(musicGain);
@@ -329,16 +381,35 @@ export async function mixVideoWithAudio(
         console.warn("Could not connect music audio source:", err);
       }
 
-      // 4. Capture Video stream from video element
-      const captureStreamFn = (videoEl as any).captureStream || (videoEl as any).mozCaptureStream;
-      if (!captureStreamFn) {
-        cleanup();
-        resolve(null);
-        return;
+      // 4. Create canvas to reliably capture decoded video frames
+      canvasEl = document.createElement('canvas');
+      canvasEl.width = vWidth;
+      canvasEl.height = vHeight;
+      const ctx = canvasEl.getContext('2d');
+      const canvasCaptureFn = (canvasEl as any).captureStream || (canvasEl as any).mozCaptureStream;
+      const videoCaptureFn = (videoEl as any).captureStream || (videoEl as any).mozCaptureStream;
+
+      let videoTrack: MediaStreamTrack | undefined;
+      if (ctx && canvasCaptureFn) {
+        const drawFrame = () => {
+          if (!videoEl || videoEl.paused || videoEl.ended) return;
+          ctx.drawImage(videoEl, 0, 0, canvasEl!.width, canvasEl!.height);
+          rafId = requestAnimationFrame(drawFrame);
+        };
+        const cStream: MediaStream = canvasCaptureFn.call(canvasEl, 30);
+        videoTrack = cStream.getVideoTracks()[0];
+        // Attach draw starter when play starts
+        videoEl.addEventListener('play', () => {
+          if (ctx && videoEl) {
+            ctx.drawImage(videoEl, 0, 0, canvasEl!.width, canvasEl!.height);
+            rafId = requestAnimationFrame(drawFrame);
+          }
+        }, { once: true });
+      } else if (videoCaptureFn) {
+        const vStream: MediaStream = videoCaptureFn.call(videoEl);
+        videoTrack = vStream.getVideoTracks()[0];
       }
 
-      const videoStream: MediaStream = captureStreamFn.call(videoEl);
-      const videoTrack = videoStream.getVideoTracks()[0];
       const mixedAudioTrack = dest.stream.getAudioTracks()[0];
 
       if (!videoTrack) {
@@ -353,19 +424,25 @@ export async function mixVideoWithAudio(
         combinedStream.addTrack(mixedAudioTrack);
       }
 
-      // Choose supported MIME type
-      let mimeType = 'video/webm;codecs=vp8,opus';
-      if (MediaRecorder.isTypeSupported('video/mp4;codecs=avc1,mp4a.40.2')) {
-        mimeType = 'video/mp4;codecs=avc1,mp4a.40.2';
-      } else if (MediaRecorder.isTypeSupported('video/mp4')) {
-        mimeType = 'video/mp4';
-      } else if (MediaRecorder.isTypeSupported('video/webm;codecs=vp9,opus')) {
-        mimeType = 'video/webm;codecs=vp9,opus';
-      } else if (MediaRecorder.isTypeSupported('video/webm')) {
-        mimeType = 'video/webm';
+      // Choose supported web-playable video MIME type
+      const mimeCandidates = [
+        'video/webm;codecs=vp8,opus',
+        'video/webm;codecs=vp9,opus',
+        'video/webm',
+        'video/mp4;codecs=avc1,mp4a.40.2',
+        'video/mp4',
+      ];
+      let mimeType = '';
+      for (const candidate of mimeCandidates) {
+        if (MediaRecorder.isTypeSupported(candidate)) {
+          mimeType = candidate;
+          break;
+        }
       }
 
-      recorder = new MediaRecorder(combinedStream, { mimeType });
+      recorder = mimeType
+        ? new MediaRecorder(combinedStream, { mimeType, videoBitsPerSecond: 2_500_000 })
+        : new MediaRecorder(combinedStream);
 
       recorder.ondataavailable = (e) => {
         if (e.data && e.data.size > 0) {
@@ -374,11 +451,20 @@ export async function mixVideoWithAudio(
       };
 
       recorder.onstop = () => {
-        const isMp4 = mimeType.includes('mp4');
-        const outputBlob = new Blob(recordedChunks, { type: isMp4 ? 'video/mp4' : 'video/webm' });
+        const actualMime = recorder?.mimeType || mimeType || 'video/webm';
+        const isMp4 = actualMime.includes('mp4');
+        const cleanType = isMp4 ? 'video/mp4' : 'video/webm';
+        const outputBlob = new Blob(recordedChunks, { type: cleanType });
+
+        if (recordedChunks.length === 0 || outputBlob.size < 1024) {
+          cleanup();
+          resolve(null);
+          return;
+        }
+
         const ext = isMp4 ? 'mp4' : 'webm';
         const mixedFile = new File([outputBlob], `rmix-studio-${Date.now()}.${ext}`, {
-          type: isMp4 ? 'video/mp4' : 'video/webm',
+          type: cleanType,
           lastModified: Date.now()
         });
 
@@ -394,31 +480,31 @@ export async function mixVideoWithAudio(
 
       if (onProgress) onProgress("Synchronizing audio & rendering video...");
 
-      recorder.start(100);
+      recorder.start(200);
       await Promise.all([videoEl.play(), audioEl.play()]);
 
-      // Progress reporting & timeout safety
+      // Progress reporting & finite timeout safety
       const startTime = Date.now();
-      const interval = setInterval(() => {
+      progressInterval = setInterval(() => {
         const elapsed = (Date.now() - startTime) / 1000;
-        const pct = Math.min(99, Math.round((elapsed / videoDuration) * 100));
+        const pct = Math.min(99, Math.round((elapsed / safeDurationSec) * 100));
         if (onProgress) onProgress(`Mixing audio: ${pct}% complete`);
-      }, 500);
+      }, 400);
 
-      videoEl.onended = () => {
-        clearInterval(interval);
+      const stopMixingRecorder = () => {
+        if (progressInterval) {
+          clearInterval(progressInterval);
+          progressInterval = null;
+        }
         if (recorder && recorder.state === 'recording') {
+          try { recorder.requestData(); } catch {}
           recorder.stop();
         }
       };
 
-      // Safety timeout in case ended doesn't fire
-      setTimeout(() => {
-        clearInterval(interval);
-        if (recorder && recorder.state === 'recording') {
-          recorder.stop();
-        }
-      }, (videoDuration + 1.5) * 1000);
+      videoEl.onended = stopMixingRecorder;
+
+      safetyTimeout = setTimeout(stopMixingRecorder, (safeDurationSec + 2) * 1000);
 
     } catch (err) {
       console.warn("Failed video-audio mixing process:", err);
