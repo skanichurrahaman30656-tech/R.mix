@@ -5,6 +5,7 @@ import { Heart, MessageCircle, Share2, Bookmark, Loader2, Users, Play, Volume2, 
 import { VideoPlayer } from '../shared/VideoPlayer';
 import { ViewTracker } from '../shared/ViewTracker';
 import { Lightbox } from '../shared/Lightbox';
+import MonetagAdSlot from '../shared/MonetagAdSlot';
 
 export function FeedPage({
   posts,
@@ -31,10 +32,22 @@ export function FeedPage({
   onJoinLive,
   onVideoTap,
   onOpenCamera,
+  adsEnabled = true,
 }: any) {
   const [lightboxSrc, setLightboxSrc] = React.useState<string | null>(null);
   const [heartPopId, setHeartPopId] = React.useState<string | null>(null);
+  const [hasScrolledFeed, setHasScrolledFeed] = React.useState(false);
   const clickTimer = React.useRef<Record<string, NodeJS.Timeout | null>>({});
+
+  React.useEffect(() => {
+    const onScroll = () => {
+      if (window.scrollY > 80) {
+        setHasScrolledFeed(true);
+      }
+    };
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => window.removeEventListener('scroll', onScroll);
+  }, []);
 
   const handleDoubleTap = (id: string, isLiked: boolean) => {
     if (!isLiked) {
@@ -404,6 +417,16 @@ export function FeedPage({
                   </div>
                 </div>
               </article>
+              {(index + 1) % 3 === 0 && (
+                <div className={`pb-3 border-b ${isDarkMode ? 'border-zinc-900' : 'border-zinc-200'}`}>
+                  <MonetagAdSlot
+                    placement="feed"
+                    slotNumber={Math.floor((index + 1) / 3)}
+                    adsEnabled={Boolean(adsEnabled) && hasScrolledFeed}
+                    isDarkMode={isDarkMode}
+                  />
+                </div>
+              )}
               </React.Fragment>
             ))}
 

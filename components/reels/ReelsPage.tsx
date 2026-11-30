@@ -2,6 +2,7 @@
 import React from 'react';
 import { Film } from 'lucide-react';
 import { ReelCardItem } from './ReelCardItem';
+import MonetagAdSlot from '../shared/MonetagAdSlot';
 
 import { Loader2 } from 'lucide-react';
 export function ReelsPage({
@@ -28,10 +29,22 @@ export function ReelsPage({
   handleCommentChange,
   submitComment,
   handleDeletePost,
-  handleEditPost
+  handleEditPost,
+  adsEnabled = true
 }: any) {
+  const scrollContainerRef = React.useRef<HTMLDivElement>(null);
+  const [hasScrolledReels, setHasScrolledReels] = React.useState(false);
+
   return (
-    <div className="h-[calc(100vh-3.5rem-4rem)] snap-y snap-mandatory overflow-y-auto no-scrollbar px-2">
+    <div
+      ref={scrollContainerRef}
+      onScroll={(e) => {
+        if (e.currentTarget.scrollTop > 80 && !hasScrolledReels) {
+          setHasScrolledReels(true);
+        }
+      }}
+      className="h-[calc(100vh-3.5rem-4rem)] snap-y snap-mandatory overflow-y-auto no-scrollbar px-2"
+    >
       {reelsFeed.length === 0 ? (
         <div className="h-full flex flex-col items-center justify-center text-center p-6 space-y-4">
           <div className="p-5 rounded-full bg-indigo-500/10 text-indigo-400 border border-indigo-500/30">
@@ -74,6 +87,17 @@ export function ReelsPage({
             setCreateMode={setCreateMode}
             setShowCreatePost={setShowCreatePost}
             />
+            {(index + 1) % 3 === 0 && (
+              <div className="w-full h-full min-h-[calc(100vh-3.5rem-4rem)] flex flex-col items-center justify-center snap-start snap-always relative bg-zinc-950 border-b border-zinc-900 px-4">
+                <MonetagAdSlot
+                  placement="reels"
+                  slotNumber={Math.floor((index + 1) / 3)}
+                  adsEnabled={Boolean(adsEnabled) && hasScrolledReels}
+                  isDarkMode={true}
+                  rootRef={scrollContainerRef}
+                />
+              </div>
+            )}
           </React.Fragment>
         ))
       )}

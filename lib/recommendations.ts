@@ -1,5 +1,40 @@
 import { SupabaseClient } from '@supabase/supabase-js';
 
+let recommendationEventsUnavailable = false;
+let userInterestSignalsUnavailable = false;
+let recommendationSettingsUnavailable = false;
+
+export function isRecommendationEventsUnavailable(): boolean {
+  return recommendationEventsUnavailable;
+}
+
+export function isUserInterestSignalsUnavailable(): boolean {
+  return userInterestSignalsUnavailable;
+}
+
+export function markRecommendationEventsUnavailable(): void {
+  recommendationEventsUnavailable = true;
+}
+
+export function markUserInterestSignalsUnavailable(): void {
+  userInterestSignalsUnavailable = true;
+}
+
+export function isMissingSchemaOrQuotaError(error: any): boolean {
+  if (!error) return false;
+  const code = String(error.code || '');
+  const message = String(error.message || '').toLowerCase();
+  return (
+    code === 'PGRST205' ||
+    code === '42P01' ||
+    code === '42703' ||
+    message.includes('could not find the table') ||
+    message.includes('does not exist') ||
+    message.includes('schema cache') ||
+    message.includes('exceed_cached_egress_quota')
+  );
+}
+
 // Supported content categories
 export const RECOMMENDER_CATEGORIES = [
   'General',
@@ -59,7 +94,7 @@ export async function trackEngagementEvent(
     session_id?: string;
   }
 ): Promise<boolean> {
-  if (typeof window === 'undefined') return false;
+  if (typeof window === 'undefined' || recommendationEventsUnavailable) return false;
 
   const { post_id, event_type, watch_duration = 0, percentage_watched = 0, user_id = null } = event;
   const sessionId = event.session_id || sessionStorage.getItem('recommendation_session_id') || 'anon';
@@ -78,7 +113,6 @@ export async function trackEngagementEvent(
     const lastTime = parseInt(lastRecorded, 10);
     // Rate-limit critical engagement events (likes, shares, saves, reports, hides) to once per 5 seconds
     if (['like', 'share', 'save', 'report', 'hide'].includes(event_type) && now - lastTime < 5000) {
-      console.warn(`[Anti-Fraud] Blocked rapid repeated ${event_type} event on post ${post_id}`);
       return false;
     }
     // Limit duplicate impressions or start events to once every 1 minute to prevent visual refresh inflating
@@ -102,22 +136,26 @@ export async function trackEngagementEvent(
       });
 
     if (error) {
-      console.error('Error inserting recommendation event:', error);
+      if (isMissingSchemaOrQuotaError(error)) {
+        recommendationEventsUnavailable = true;
+        return false;
+      }
+      console.warn('Recommendation event insert skipped:', error.message || error);
       return false;
     }
 
     // --- PERSONALIZATION LEARNING LOOP ---
     // If user is authenticated, we update their category affinity score
-    if (user_id && ['watch_time', 'like', 'comment', 'share', 'save', 'video_completion', 'replay'].includes(event_type)) {
-      // 1. Fetch post category
+    if (!userInterestSignalsUnavailable && user_id && ['watch_time', 'like', 'comment', 'share', 'save', 'video_completion', 'replay'].includes(event_type)) {
+      // 1. Fetch post text/category safely without assuming category column exists
       const { data: postData } = await supabase
         .from('posts')
-        .select('category, caption')
+        .select('content')
         .eq('id', post_id)
-        .single();
+        .maybeSingle();
 
       if (postData) {
-        const category = postData.category || extractCategoryFromText(postData.caption || '');
+        const category = extractCategoryFromText(postData.content || '');
         
         // Compute affinity delta
         let delta = 0.1; // Default watch-time or engagement bump
@@ -129,17 +167,24 @@ export async function trackEngagementEvent(
         if (event_type === 'skip') delta = -0.3; // Negative feedback reduces affinity
 
         // Upsert signal score
-        const { data: existingSignal } = await supabase
+        const { data: existingSignal, error: signalFetchError } = await supabase
           .from('user_interest_signals')
           .select('score')
           .eq('user_id', user_id)
           .eq('category', category)
           .maybeSingle();
 
+        if (signalFetchError) {
+          if (isMissingSchemaOrQuotaError(signalFetchError)) {
+            userInterestSignalsUnavailable = true;
+          }
+          return true;
+        }
+
         const currentScore = existingSignal ? Number(existingSignal.score) : 0.0;
         const newScore = Math.max(-5.0, Math.min(10.0, currentScore + delta));
 
-        await supabase
+        const { error: upsertErr } = await supabase
           .from('user_interest_signals')
           .upsert({
             user_id,
@@ -147,12 +192,16 @@ export async function trackEngagementEvent(
             score: newScore,
             updated_at: new Date().toISOString()
           }, { onConflict: 'user_id,category' });
+
+        if (upsertErr && isMissingSchemaOrQuotaError(upsertErr)) {
+          userInterestSignalsUnavailable = true;
+        }
       }
     }
 
     return true;
   } catch (err) {
-    console.error('Failed to log engagement event:', err);
+    console.warn('Skipped engagement event logging:', err);
     return false;
   }
 }
@@ -161,17 +210,23 @@ export async function trackEngagementEvent(
  * Fetches the test audience threshold limit settings from Supabase.
  */
 export async function getAudienceSettings(supabase: SupabaseClient) {
+  if (recommendationSettingsUnavailable) {
+    return { stage_1_audience_size: 10, stage_2_audience_size: 50, stage_3_audience_size: 250 };
+  }
   try {
     const { data, error } = await supabase
       .from('recommendation_settings')
       .select('*')
       .eq('id', 1)
       .single();
+    if (error && isMissingSchemaOrQuotaError(error)) {
+      recommendationSettingsUnavailable = true;
+    }
     if (!error && data) {
       return data;
     }
   } catch (err) {
-    console.error('Error fetching settings:', err);
+    console.warn('Using default audience settings:', err);
   }
   return { stage_1_audience_size: 10, stage_2_audience_size: 50, stage_3_audience_size: 250 };
 }
@@ -184,16 +239,21 @@ export async function rankAndPersonalizePosts(
   rawPosts: any[],
   currentUserId: string | null
 ): Promise<any[]> {
+  if (recommendationEventsUnavailable) {
+    return rawPosts;
+  }
   try {
     // 1. Fetch user category interest scores
     let userInterests: Record<string, number> = {};
-    if (currentUserId) {
-      const { data: interestData } = await supabase
+    if (currentUserId && !userInterestSignalsUnavailable) {
+      const { data: interestData, error: interestError } = await supabase
         .from('user_interest_signals')
         .select('category, score')
         .eq('user_id', currentUserId);
 
-      if (interestData) {
+      if (interestError && isMissingSchemaOrQuotaError(interestError)) {
+        userInterestSignalsUnavailable = true;
+      } else if (interestData) {
         interestData.forEach((sig) => {
           userInterests[sig.category] = Number(sig.score);
         });
@@ -211,6 +271,9 @@ export async function rankAndPersonalizePosts(
 
     // If recommendation_events table is missing, schema cache issue, or query fails, gracefully fallback to raw posts
     if (eventsError || !recentEvents) {
+      if (isMissingSchemaOrQuotaError(eventsError)) {
+        recommendationEventsUnavailable = true;
+      }
       return rawPosts;
     }
 
@@ -348,7 +411,7 @@ export async function rankAndPersonalizePosts(
     // We will just return scoredPosts to ensure NO videos disappear.
     return scoredPosts;
   } catch (err) {
-    console.error('Failed to rank and personalize recommendations:', err);
+    console.warn('Recommendation ranking skipped (using raw feed):', err);
     return rawPosts; // Safe fallback to raw database array if ranking errors out
   }
 }

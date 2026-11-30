@@ -5,6 +5,7 @@ import Image from "next/image";
 import { VideoPlayer } from "./shared/VideoPlayer";
 import { MainMenuPanel } from "./shared/MainMenuPanel";
 import { ViewTracker } from "./shared/ViewTracker";
+import { cleanupMonetagAds } from "./shared/MonetagAdSlot";
 const StoryViewer = dynamic(() => import('./story/StoryViewer').then(mod => mod.StoryViewer), { ssr: false });
 import { useState, useEffect, useRef } from 'react';
 import { useRouter } from 'next/navigation';
@@ -33,8 +34,60 @@ const EditProfileModal = dynamic(() => import('./shared/EditProfileModal'), { ss
 
 const SettingsSystem = dynamic(() => import('./settings/SettingsSystem').then(mod => mod.SettingsSystem), { ssr: false });
 import { compressImage } from '@/lib/compress';
-import { rankAndPersonalizePosts, trackEngagementEvent } from '@/lib/recommendations';
+import {
+  rankAndPersonalizePosts,
+  trackEngagementEvent,
+  isRecommendationEventsUnavailable,
+  isUserInterestSignalsUnavailable,
+  markRecommendationEventsUnavailable,
+  markUserInterestSignalsUnavailable,
+  isMissingSchemaOrQuotaError
+} from '@/lib/recommendations';
 
+
+const VIDEO_EXT_RE = /\.(mp4|webm|mov|ogg|m4v|mkv|3gp)(\?|#|$)/i;
+const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|avif|svg|heic)(\?|#|$)/i;
+
+function extractMediaList(mediaUrl: any): string[] {
+  if (!mediaUrl) return [];
+  if (Array.isArray(mediaUrl)) {
+    return mediaUrl.filter((u): u is string => typeof u === 'string' && u.trim().length > 0);
+  }
+  if (typeof mediaUrl === 'string') {
+    const trimmed = mediaUrl.trim();
+    if (!trimmed) return [];
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        return parsed.filter((u): u is string => typeof u === 'string' && u.trim().length > 0);
+      }
+      if (typeof parsed === 'string' && parsed.trim()) {
+        return [parsed.trim()];
+      }
+    } catch {
+      return [trimmed];
+    }
+  }
+  return [];
+}
+
+function getPrimaryMediaSrc(p: any): string | null {
+  const list = extractMediaList(p?.media_url);
+  return list[0] || p?.video_url || p?.image || p?.image_url || null;
+}
+
+function isVideoPostItem(p: any): boolean {
+  if (!p) return false;
+  const t = (p.type ?? '').toString().trim().toLowerCase();
+  if (t === 'reel' || t === 'reels' || t === 'video' || t === 'videos' || t.startsWith('video/')) {
+    return true;
+  }
+  if (p.video_url) return true;
+  const mediaList = extractMediaList(p.media_url);
+  if (mediaList.some((u) => VIDEO_EXT_RE.test(u))) return true;
+  if (p.image && VIDEO_EXT_RE.test(p.image)) return true;
+  return false;
+}
 
 interface MainDashboardClientProps {
   initialViewMode?: 'feed' | 'reels' | 'profile' | 'settings' | 'search' | 'live';
@@ -48,6 +101,7 @@ export default function MainDashboardClient({
   const router = useRouter();
   const [posts, setPosts] = useState<any[]>([]);
   const [profilePosts, setProfilePosts] = useState<any[]>([]);
+  const [profileLoading, setProfileLoading] = useState(false);
   const postsRef = useRef(posts);
   useEffect(() => {
     postsRef.current = posts;
@@ -110,7 +164,26 @@ export default function MainDashboardClient({
   const [searchLoading, setSearchLoading] = useState(false);
   const [showMainMenu, setShowMainMenu] = useState(false);
   const [viewMode, setViewMode] = useState<'feed' | 'reels' | 'profile' | 'settings' | 'search' | 'live'>(initialViewMode);
-  useEffect(() => { window.scrollTo(0, 0); }, [viewMode]);
+  useEffect(() => {
+    window.scrollTo(0, 0);
+    if (viewMode !== 'feed' && viewMode !== 'reels') {
+      cleanupMonetagAds();
+    }
+  }, [viewMode]);
+  useEffect(() => {
+    if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
+      navigator.serviceWorker
+        .getRegistrations()
+        .then((regs) => {
+          regs.forEach((reg) => {
+            if (reg.active?.scriptURL?.endsWith('/sw.js')) {
+              reg.unregister();
+            }
+          });
+        })
+        .catch(() => {});
+    }
+  }, []);
   const [profileTab, setProfileTab] = useState<'posts' | 'reels' | 'photos' | 'videos' | 'copyright'>('posts');
   const [showProfileReelsViewer, setShowProfileReelsViewer] = useState(false);
   const [dashboardTab, setDashboardTab] = useState<'overview' | 'analytics' | 'content' | 'audience' | 'engagement' | 'monetization' | 'recommendations'>('overview');
@@ -197,18 +270,22 @@ export default function MainDashboardClient({
       setLoadingViralTab(true);
       try {
         // Fetch Interest Signals
-        const { data: signals, error: sigErr } = await supabase
-          .from('user_interest_signals')
-          .select('*')
-          .eq('user_id', user.id)
-          .order('affinity_score', { ascending: false });
-        if (!sigErr && signals) {
-          setInterestSignals(signals);
+        if (!isUserInterestSignalsUnavailable()) {
+          const { data: signals, error: sigErr } = await supabase
+            .from('user_interest_signals')
+            .select('*')
+            .eq('user_id', user.id)
+            .order('score', { ascending: false });
+          if (sigErr && isMissingSchemaOrQuotaError(sigErr)) {
+            markUserInterestSignalsUnavailable();
+          } else if (!sigErr && signals) {
+            setInterestSignals(signals);
+          }
         }
 
         // Fetch creator post IDs
         const ownPostIds = posts.filter(p => p.user_id === user.id).map(p => p.id);
-        if (ownPostIds.length > 0) {
+        if (ownPostIds.length > 0 && !isRecommendationEventsUnavailable()) {
           // Fetch events that happened on our own content
           const { data: events, error: evErr } = await supabase
             .from('recommendation_events')
@@ -224,7 +301,9 @@ export default function MainDashboardClient({
             .in('post_id', ownPostIds)
             .order('created_at', { ascending: false })
             .limit(10);
-          if (!evErr && events) {
+          if (evErr && isMissingSchemaOrQuotaError(evErr)) {
+            markRecommendationEventsUnavailable();
+          } else if (!evErr && events) {
             setRecommendationEvents(events);
           }
         }
@@ -288,6 +367,7 @@ export default function MainDashboardClient({
     try {
       await supabase.from('posts').delete().match({ id: postId });
       setPosts(prev => prev.filter(p => p.id !== postId));
+      setProfilePosts(prev => prev.filter(p => p.id !== postId));
       setSelectedProfilePost(null);
     } catch (err) {
       console.warn('Error deleting post:', err);
@@ -304,6 +384,7 @@ export default function MainDashboardClient({
     try {
       await supabase.from('posts').update({ content: editPostCaption }).match({ id: selectedProfilePost.id });
       setPosts(prev => prev.map(p => p.id === selectedProfilePost.id ? { ...p, caption: editPostCaption } : p));
+      setProfilePosts(prev => prev.map(p => p.id === selectedProfilePost.id ? { ...p, caption: editPostCaption } : p));
       setSelectedProfilePost((prev: any) => prev ? { ...prev, caption: editPostCaption } : null);
       setIsEditingPostModal(false);
     } catch (err) {
@@ -340,6 +421,8 @@ export default function MainDashboardClient({
   };
   
   const fetchProfilePosts = async (targetUid: string) => {
+    if (!targetUid) return;
+    setProfileLoading(true);
     try {
       const { data, error } = await supabase
         .from('posts')
@@ -362,7 +445,7 @@ export default function MainDashboardClient({
           return;
         }
         console.warn("Primary profile posts query failed; using safe core-post fallback.", error);
-        const { data: fallbackData } = await supabase
+        const { data: fallbackData, error: fallbackError } = await supabase
           .from('posts')
           .select(`
             *,
@@ -373,74 +456,147 @@ export default function MainDashboardClient({
           `)
           .eq('user_id', targetUid)
           .order('created_at', { ascending: false });
-        if (fallbackData) profileData = fallbackData;
+
+        if (!fallbackError && fallbackData) {
+          profileData = fallbackData;
+        } else {
+          const { data: bareData } = await supabase
+            .from('posts')
+            .select('*')
+            .eq('user_id', targetUid)
+            .order('created_at', { ascending: false });
+          if (bareData) profileData = bareData;
+        }
       }
 
-      if (profileData) {
-        const formattedPosts = profileData.map((p: any) => {
-          let mediaList: string[] = [];
-          if (p.media_url) {
-            if (Array.isArray(p.media_url)) {
-              mediaList = p.media_url;
-            } else if (typeof p.media_url === 'string') {
-              try {
-                const parsed = JSON.parse(p.media_url);
-                if (Array.isArray(parsed)) mediaList = parsed;
-                else if (typeof parsed === 'string') mediaList = [parsed];
-              } catch {
-                mediaList = [p.media_url];
-              }
-            }
+      const formattedPosts = (profileData || []).map((p: any) => {
+        const mediaList = extractMediaList(p.media_url);
+        const primaryMedia = mediaList[0] || p.video_url || p.image_url || null;
+        const likesCount = Array.isArray(p.likes) ? p.likes.length : 0;
+        const commentsCount = Array.isArray(p.comments) ? p.comments.length : 0;
+        const prof = Array.isArray(p.profiles) ? p.profiles[0] : p.profiles;
+        const isVideoMedia = Boolean(p.video_url) || mediaList.some((u) => VIDEO_EXT_RE.test(u));
+        const isImageMedia = Boolean(p.image_url) || mediaList.some((u) => IMAGE_EXT_RE.test(u));
+        const rawType = (p.media_type || p.type || '').toString().trim().toLowerCase();
+        const resolvedType = (
+          rawType === 'video' || rawType === 'videos' || rawType === 'reel' || rawType === 'reels' || rawType.startsWith('video/') || isVideoMedia
+            ? (rawType === 'reel' || rawType === 'reels' ? 'reel' : 'video')
+            : (rawType === 'photo' || rawType === 'image' || rawType.startsWith('image/') || isImageMedia)
+            ? 'image'
+            : (rawType && rawType !== 'text' ? rawType : (primaryMedia ? (isVideoMedia ? 'video' : 'image') : 'text'))
+        );
+        const metricViews = Array.isArray(p.post_metrics) ? (p.post_metrics[0]?.view_count ?? 0) : (p.post_metrics?.view_count ?? 0);
+        const rawViews = Array.isArray(p.post_views) ? p.post_views.length : 0;
+        const totalViews = Math.max(Number(metricViews || 0), Number(rawViews || 0));
+
+        return {
+          id: p.id,
+          author: prof?.username || prof?.full_name || `user_${(p.user_id || "").substring(0, 8)}`,
+          handle: `@${prof?.username || 'user'}`,
+          avatar: prof?.avatar_url || 'https://www.gravatar.com/avatar/?d=mp',
+          image: primaryMedia,
+          video_url: p.video_url || (isVideoMedia ? primaryMedia : null),
+          media_url: p.media_url || (primaryMedia ? JSON.stringify([primaryMedia]) : null),
+          image_url: p.image_url,
+          audio_url: p.audio_url,
+          media_urls: mediaList.length > 0 ? mediaList : (primaryMedia ? [primaryMedia] : []),
+          type: resolvedType,
+          likes: likesCount,
+          comments: Array.isArray(p.comments) ? p.comments : [],
+          commentsCount: commentsCount,
+          caption: p.content,
+          views: totalViews,
+          savesCount: Array.isArray(p.saved_posts) ? p.saved_posts.length : 0,
+          post_views: Array.isArray(p.post_views) ? p.post_views : [],
+          post_metrics: p.post_metrics,
+          isLiked: user?.id && Array.isArray(p.likes) ? p.likes.some((l: any) => l.user_id === user?.id) : false,
+          isBookmarked: user?.id && Array.isArray(p.saved_posts) ? p.saved_posts.some((s: any) => s.user_id === user?.id) : false,
+          showComments: false,
+          newComment: '',
+          user_id: p.user_id,
+          created_at: p.created_at
+        };
+      });
+
+      // Merge any legacy records stored directly in `videos` or `reels` tables if present
+      const existingIds = new Set(formattedPosts.map((item: any) => item.id));
+      const existingMediaUrls = new Set(formattedPosts.map((item: any) => getPrimaryMediaSrc(item)).filter(Boolean));
+
+      const [legacyVideosRes, legacyReelsRes] = await Promise.all([
+        supabase.from('videos').select('*').eq('user_id', targetUid).order('created_at', { ascending: false }),
+        supabase.from('reels').select('*').eq('user_id', targetUid).order('created_at', { ascending: false })
+      ]);
+
+      const legacyRows: any[] = [];
+      if (!legacyVideosRes.error && Array.isArray(legacyVideosRes.data)) {
+        legacyVideosRes.data.forEach((v: any) => {
+          if (v.video_url && !existingIds.has(v.id) && !existingMediaUrls.has(v.video_url)) {
+            legacyRows.push({
+              id: v.id,
+              author: `user_${(v.user_id || "").substring(0, 8)}`,
+              handle: '@user',
+              avatar: 'https://www.gravatar.com/avatar/?d=mp',
+              image: v.video_url,
+              video_url: v.video_url,
+              media_url: JSON.stringify([v.video_url]),
+              media_urls: [v.video_url],
+              type: 'video',
+              likes: 0,
+              comments: [],
+              commentsCount: 0,
+              caption: v.title || v.description || '',
+              views: Number(v.views || 0),
+              savesCount: 0,
+              post_views: [],
+              isLiked: false,
+              isBookmarked: false,
+              showComments: false,
+              newComment: '',
+              user_id: v.user_id,
+              created_at: v.created_at
+            });
           }
-          const likesCount = Array.isArray(p.likes) ? p.likes.length : 0;
-          const commentsCount = Array.isArray(p.comments) ? p.comments.length : 0;
-          const prof = Array.isArray(p.profiles) ? p.profiles[0] : p.profiles;
-          const isVideoMedia = Boolean(p.video_url) || Boolean(mediaList[0] && /\.(mp4|webm|mov|ogg|m4v)$/i.test(mediaList[0]));
-          const isImageMedia = Boolean(p.image_url) || Boolean(mediaList[0] && /\.(png|jpe?g|gif|webp|avif|svg)$/i.test(mediaList[0]));
-          const resolvedType = p.media_type || (
-            p.type === 'video' || p.type === 'reel' || (p.type && p.type.toString().startsWith('video/')) || isVideoMedia
-              ? (p.type === 'reel' ? 'reel' : 'video')
-              : (p.type === 'photo' || p.type === 'image' || (p.type && p.type.toString().startsWith('image/')) || isImageMedia)
-              ? 'image'
-              : (p.type && p.type !== 'text' ? p.type : (mediaList.length > 0 ? (isVideoMedia ? 'video' : 'image') : 'text'))
-          );
-          const metricViews = Array.isArray(p.post_metrics) ? (p.post_metrics[0]?.view_count ?? 0) : (p.post_metrics?.view_count ?? 0);
-          const rawViews = Array.isArray(p.post_views) ? p.post_views.length : 0;
-          const totalViews = Math.max(Number(metricViews || 0), Number(rawViews || 0));
-
-          return {
-            id: p.id,
-            author: prof?.username || prof?.full_name || `user_${(p.user_id || "").substring(0, 8)}`,
-            handle: `@${prof?.username || 'user'}`,
-            avatar: prof?.avatar_url || 'https://www.gravatar.com/avatar/?d=mp',
-            image: mediaList[0] || null,
-            video_url: p.video_url,
-            media_url: p.media_url,
-            image_url: p.image_url,
-            audio_url: p.audio_url,
-            media_urls: mediaList,
-            type: resolvedType,
-            likes: likesCount,
-            comments: Array.isArray(p.comments) ? p.comments : [],
-            commentsCount: commentsCount,
-            caption: p.content,
-            views: totalViews,
-            savesCount: Array.isArray(p.saved_posts) ? p.saved_posts.length : 0,
-            post_views: Array.isArray(p.post_views) ? p.post_views : [],
-            post_metrics: p.post_metrics,
-            isLiked: user?.id && Array.isArray(p.likes) ? p.likes.some((l: any) => l.user_id === user?.id) : false,
-            isBookmarked: user?.id && Array.isArray(p.saved_posts) ? p.saved_posts.some((s: any) => s.user_id === user?.id) : false,
-            showComments: false,
-            newComment: '',
-            user_id: p.user_id,
-            created_at: p.created_at
-          };
         });
-
-        setProfilePosts(formattedPosts);
       }
+      if (!legacyReelsRes.error && Array.isArray(legacyReelsRes.data)) {
+        legacyReelsRes.data.forEach((r: any) => {
+          if (r.video_url && !existingIds.has(r.id) && !existingMediaUrls.has(r.video_url)) {
+            legacyRows.push({
+              id: r.id,
+              author: `user_${(r.user_id || "").substring(0, 8)}`,
+              handle: '@user',
+              avatar: 'https://www.gravatar.com/avatar/?d=mp',
+              image: r.video_url,
+              video_url: r.video_url,
+              media_url: JSON.stringify([r.video_url]),
+              media_urls: [r.video_url],
+              type: 'reel',
+              likes: 0,
+              comments: [],
+              commentsCount: 0,
+              caption: r.caption || '',
+              views: Number(r.views || 0),
+              savesCount: 0,
+              post_views: [],
+              isLiked: false,
+              isBookmarked: false,
+              showComments: false,
+              newComment: '',
+              user_id: r.user_id,
+              created_at: r.created_at
+            });
+          }
+        });
+      }
+
+      const mergedProfilePosts = [...formattedPosts, ...legacyRows].sort(
+        (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
+      );
+      setProfilePosts(mergedProfilePosts);
     } catch (err) {
       console.warn("Error fetching profile posts:", err);
+    } finally {
+      setProfileLoading(false);
     }
   };
 
@@ -508,6 +664,7 @@ export default function MainDashboardClient({
       const reach = reachSet.size;
       const engagement = tViews > 0 ? ((tLikes + tComments) / tViews) * 100 : 0;
 
+      setProfilePosts([]);
       setViewingProfileUser(targetProf || { id: targetUserId, username: `user_${targetUserId.substring(0, 8)}`, full_name: 'Creator' });
       setViewingProfileStats({
         followers: fCount || 0,
@@ -1363,9 +1520,9 @@ export default function MainDashboardClient({
   const userOwnPosts = posts.filter(p => p.user_id === user?.id);
 
   const profileTabFilteredPosts = userOwnPosts.filter(p => {
-    const t = p.type?.toString().toLowerCase() || '';
-    const isVideo = t === 'reel' || t === 'video' || t.startsWith('video/') || Boolean(p.video_url) || Boolean(p.image && /\.(mp4|webm|mov|ogg|m4v)$/i.test(p.image));
-    const isPhoto = t === 'photo' || t === 'image' || t.startsWith('image/') || (!isVideo && Boolean(p.image));
+    const t = p.type?.toString().trim().toLowerCase() || '';
+    const isVideo = isVideoPostItem(p);
+    const isPhoto = t === 'photo' || t === 'image' || t.startsWith('image/') || (!isVideo && Boolean(getPrimaryMediaSrc(p)));
     if (profileTab === 'reels') return t === 'reel' || isVideo;
     if (profileTab === 'videos') return isVideo;
     if (profileTab === 'photos') return isPhoto;
@@ -1374,11 +1531,7 @@ export default function MainDashboardClient({
   });
 
   // Dedicated Reels Feed from database only
-  const reelsFeed = posts.filter(p => {
-    const t = p.type?.toString().toLowerCase() || '';
-    const isVideo = t === 'reel' || t === 'video' || t.startsWith('video/') || Boolean(p.video_url) || Boolean(p.image && /\.(mp4|webm|mov|ogg|m4v)$/i.test(p.image));
-    return isVideo;
-  });
+  const reelsFeed = posts.filter(p => isVideoPostItem(p));
 
   // Real Computed User Analytics for Professional Dashboard
   const totalUserPostsCount = dashboardStats.totalPosts;
@@ -1627,6 +1780,20 @@ export default function MainDashboardClient({
 
         {/* ==================== VIEW MODE 1: GLOBAL HOME FEED ==================== */}
         {viewMode === 'feed' && (() => {
+          const adsEnabled =
+            !showIntro &&
+            !showMainMenu &&
+            !showCreateChoiceModal &&
+            !showCreatePost &&
+            !showCameraStudio &&
+            !showEditProfile &&
+            !showFullDashboard &&
+            !showNotificationsModal &&
+            !showMessagesModal &&
+            selectedStoryIndex === null &&
+            !selectedProfilePost &&
+            !showPayoutModal &&
+            !sharePostId;
           // DIAGNOSTIC (CHECKPOINT G): FeedPage render boundary
           console.log(`[FEED_DIAG][FEEDPAGE_RENDER] postsLength=${posts.length} loading=${loading} isLoadingMore=${isLoadingMore}`);
           return (
@@ -1661,6 +1828,7 @@ export default function MainDashboardClient({
                 setViewMode('reels');
               }}
               onOpenCamera={() => setShowCameraStudio(true)}
+              adsEnabled={adsEnabled}
             />
           );
         })()}
@@ -1702,6 +1870,21 @@ export default function MainDashboardClient({
             handleBookmark={handleBookmark}
             openUserProfile={openUserProfile}
             user={user}
+            adsEnabled={
+              !showIntro &&
+              !showMainMenu &&
+              !showCreateChoiceModal &&
+              !showCreatePost &&
+              !showCameraStudio &&
+              !showEditProfile &&
+              !showFullDashboard &&
+              !showNotificationsModal &&
+              !showMessagesModal &&
+              selectedStoryIndex === null &&
+              !selectedProfilePost &&
+              !showPayoutModal &&
+              !sharePostId
+            }
           />
         )}
         {/* ==================== VIEW MODE 6: LIVE STREAMING SECTION ==================== */}
@@ -1723,11 +1906,16 @@ export default function MainDashboardClient({
           const isOwner = !viewingProfileUser || viewingProfileUser.id === user?.id;
           const displayProf = isOwner ? profile : viewingProfileUser;
           const targetOwnerId = displayProf?.id || (isOwner ? user?.id : null);
-          const displayUserPosts = profilePosts;
+          const feedMatchingUserPosts = targetOwnerId ? posts.filter(p => p.user_id === targetOwnerId) : [];
+          const profilePostIds = new Set(profilePosts.map(p => p.id));
+          const displayUserPosts = [
+            ...profilePosts,
+            ...feedMatchingUserPosts.filter(p => !profilePostIds.has(p.id))
+          ];
           const displayFilteredPosts = displayUserPosts.filter(p => {
-            const t = p.type?.toString().toLowerCase() || '';
-            const isVideo = t === 'reel' || t === 'video' || t.startsWith('video/') || Boolean(p.video_url) || Boolean(p.image && /\.(mp4|webm|mov|ogg|m4v)$/i.test(p.image));
-            const isPhoto = t === 'photo' || t === 'image' || t.startsWith('image/') || (!isVideo && Boolean(p.image));
+            const t = p.type?.toString().trim().toLowerCase() || '';
+            const isVideo = isVideoPostItem(p);
+            const isPhoto = t === 'photo' || t === 'image' || t.startsWith('image/') || (!isVideo && Boolean(getPrimaryMediaSrc(p)));
             if (profileTab === 'reels') return t === 'reel' || isVideo;
             if (profileTab === 'videos') return isVideo;
             if (profileTab === 'photos') return isPhoto;
@@ -2085,6 +2273,10 @@ export default function MainDashboardClient({
                 <div className="pt-4 px-2">
                   <CopyrightManagementSection supabase={supabase} user={displayProf} />
                 </div>
+              ) : profileLoading && displayFilteredPosts.length === 0 ? (
+                <div className="py-12 flex items-center justify-center">
+                  <Loader2 className="w-6 h-6 animate-spin text-indigo-500" />
+                </div>
               ) : displayFilteredPosts.length === 0 ? (
                 <div className="text-center py-12 text-zinc-500 text-sm">
                   No items found in {profileTab}
@@ -2092,20 +2284,32 @@ export default function MainDashboardClient({
               ) : (
                 <div className="grid grid-cols-3 gap-1.5 pt-1">
                   {displayFilteredPosts.map((p) => {
-                    const mediaList = typeof p.media_url === "string" ? (() => { try { const parsed = JSON.parse(p.media_url); return Array.isArray(parsed) ? parsed : [parsed]; } catch { return [p.media_url]; } })() : p.media_url || [];
-                    const mediaSrc = mediaList[0] || p.image;
+                    const mediaSrc = getPrimaryMediaSrc(p);
+                    const isVideo = isVideoPostItem(p);
                     return (
                       <div 
                         key={p.id} 
                         onClick={() => setSelectedProfilePost(p)}
                         className="aspect-square bg-zinc-900 relative rounded-xl overflow-hidden group cursor-pointer border border-zinc-800/50 shadow-sm"
                       >
-                        {p.type === 'video' || p.type === 'reel' || (p.type && p.type.toString().startsWith('video/')) || Boolean(p.video_url) || Boolean(mediaSrc && /\.(mp4|webm|mov|ogg|m4v)$/i.test(mediaSrc)) ? (
-                          <div className="w-full h-full relative">
+                        {isVideo ? (
+                          <div className="w-full h-full relative bg-zinc-900">
                             {mediaSrc ? (
-                              <video src={`${mediaSrc}#t=0.1`} className="w-full h-full object-cover pointer-events-none" preload="metadata" muted playsInline />
+                              <video
+                                src={mediaSrc}
+                                className="w-full h-full object-cover pointer-events-none"
+                                preload="auto"
+                                muted
+                                playsInline
+                                onLoadedMetadata={(e) => {
+                                  const vid = e.currentTarget;
+                                  if (vid.currentTime === 0 && Number.isFinite(vid.duration) && vid.duration > 0.2) {
+                                    try { vid.currentTime = 0.1; } catch {}
+                                  }
+                                }}
+                              />
                             ) : null}
-                            <div className="absolute inset-0 bg-black/30 flex items-center justify-center">
+                            <div className="absolute inset-0 bg-black/15 flex items-center justify-center pointer-events-none">
                               <div className="w-9 h-9 rounded-full bg-black/60 flex items-center justify-center text-white backdrop-blur-sm">
                                 <Play className="w-4 h-4 fill-white ml-0.5" />
                               </div>
@@ -3251,17 +3455,19 @@ export default function MainDashboardClient({
             {(() => {
               const isOwner = !(viewingProfileUser) || viewingProfileUser.id === user?.id;
               const displayProf = isOwner ? profile : viewingProfileUser;
-              const displayUserPosts = posts.filter(p => p.user_id === displayProf?.id);
-              const profileReels = displayUserPosts.filter(p => {
-                const t = p.type?.toString().toLowerCase() || '';
-                return t === 'reel' || t === 'video' || t.startsWith('video/');
-              });
+              const targetOwnerId = displayProf?.id || (isOwner ? user?.id : null);
+              const feedUserPosts = targetOwnerId ? posts.filter(p => p.user_id === targetOwnerId) : [];
+              const profIds = new Set(profilePosts.map(p => p.id));
+              const displayUserPosts = [
+                ...profilePosts,
+                ...feedUserPosts.filter(p => !profIds.has(p.id))
+              ];
+              const profileReels = displayUserPosts.filter(p => isVideoPostItem(p));
               if (profileReels.length === 0) {
                 return <div className="text-center py-12 text-zinc-500">No reels or videos found for this profile.</div>;
               }
-              return profileReels.map((reel, idx) => {
-                const mediaList = typeof reel.media_url === "string" ? (() => { try { const parsed = JSON.parse(reel.media_url); return Array.isArray(parsed) ? parsed : [parsed]; } catch { return [reel.media_url]; } })() : reel.media_url || [];
-                const mediaSrc = mediaList[0] || reel.image;
+              return profileReels.map((reel) => {
+                const mediaSrc = getPrimaryMediaSrc(reel);
                 return (
                   <div key={reel.id} className="space-y-6">
                     <div className="bg-zinc-900 border border-zinc-800 rounded-2xl overflow-hidden p-4 space-y-3 shadow-xl">
@@ -3275,9 +3481,9 @@ export default function MainDashboardClient({
                         </div>
                       </div>
                       <p className="text-sm text-zinc-200">{reel.caption}</p>
-                      <div className="rounded-xl overflow-hidden bg-black aspect-[9/16] max-h-[500px] flex items-center justify-center relative">
+                      <div className="rounded-xl overflow-hidden bg-black aspect-[9/16] max-h-[500px] w-full flex items-center justify-center relative">
                         {mediaSrc ? (
-                          <video src={mediaSrc} className="w-full h-full object-cover" controls={false} playsInline preload="metadata" />
+                          <VideoPlayer src={mediaSrc} className="w-full h-full" controls={true} playsInline preload="metadata" />
                         ) : (
                           <div className="text-zinc-500 text-xs">No media</div>
                         )}
@@ -3339,25 +3545,28 @@ export default function MainDashboardClient({
             </div>
 
             {/* Media Area */}
-            <div className="flex-1 bg-black flex items-center justify-center relative overflow-hidden max-h-[450px]">
-              {(() => {
-                const mediaList = typeof selectedProfilePost.media_url === "string" ? (() => { try { const parsed = JSON.parse(selectedProfilePost.media_url); return Array.isArray(parsed) ? parsed : [parsed]; } catch { return [selectedProfilePost.media_url]; } })() : selectedProfilePost.media_url || [];
-                const mediaSrc = mediaList[0] || selectedProfilePost.image;
-                const isVideo = selectedProfilePost.type === 'video' || selectedProfilePost.type === 'reel' || (selectedProfilePost.type && selectedProfilePost.type.toString().startsWith('video/')) || Boolean(selectedProfilePost.video_url) || Boolean(mediaSrc && /\.(mp4|webm|mov|ogg|m4v)$/i.test(mediaSrc));
-                if (isVideo) {
-                  return (
-                    <VideoPlayer src={mediaSrc} className="w-full h-full max-h-[450px]" autoPlay muted={false} controls={false} playsInline />
-                  );
-                }
-                return mediaSrc ? (
-                  <Image width={800} height={800} referrerPolicy="no-referrer" src={mediaSrc} alt="Post content" className="w-full h-full object-contain" />
-                ) : (
-                  <div className="p-6 text-center text-zinc-400 text-sm">
-                    {selectedProfilePost.caption}
+            {(() => {
+              const mediaSrc = getPrimaryMediaSrc(selectedProfilePost);
+              const isVideo = isVideoPostItem(selectedProfilePost);
+              if (isVideo && mediaSrc) {
+                return (
+                  <div className="w-full h-[360px] sm:h-[440px] bg-black flex items-center justify-center relative overflow-hidden">
+                    <VideoPlayer src={mediaSrc} className="w-full h-full" autoPlay muted={false} controls={true} playsInline preload="auto" />
                   </div>
                 );
-              })()}
-            </div>
+              }
+              return (
+                <div className="flex-1 bg-black flex items-center justify-center relative overflow-hidden max-h-[450px]">
+                  {mediaSrc ? (
+                    <Image width={800} height={800} referrerPolicy="no-referrer" src={mediaSrc} alt="Post content" className="w-full h-full object-contain" />
+                  ) : (
+                    <div className="p-6 text-center text-zinc-400 text-sm">
+                      {selectedProfilePost.caption}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* Caption & Stats */}
             <div className="p-4 border-t border-zinc-800 bg-zinc-950">
