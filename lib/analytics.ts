@@ -2,33 +2,23 @@ export const trackView = async (supabase: any, type: string, id: string, userId?
   if (typeof window === 'undefined' || !id) return;
   
   try {
-    // 1. Resolve active user session if not directly supplied
+    // 1. Resolve active authenticated (non-anonymous) user session if present
     let activeUserId = userId;
     let accessToken: string | undefined;
 
     const { data: sessionData } = await supabase.auth.getSession();
-    if (sessionData?.session?.user) {
-      activeUserId = activeUserId || sessionData.session.user.id;
+    const sessionUser = sessionData?.session?.user;
+    if (sessionUser && !sessionUser.is_anonymous) {
+      activeUserId = activeUserId || sessionUser.id;
       accessToken = sessionData.session.access_token;
-    } else {
-      // Ensure visitor has an authenticated anonymous session so they have an auth.uid()
-      try {
-        const { data: anonData } = await supabase.auth.signInAnonymously();
-        if (anonData?.session?.user) {
-          activeUserId = anonData.session.user.id;
-          accessToken = anonData.session.access_token;
-        }
-      } catch (anonErr) {
-        console.warn("Could not initiate anonymous visitor session:", anonErr);
-      }
     }
 
-    const sessionKey = `viewed_${type}_${id}_${activeUserId || 'anon'}`;
+    const sessionKey = `viewed_${type}_${id}_${activeUserId || 'guest'}`;
     if (sessionStorage.getItem(sessionKey)) return;
     sessionStorage.setItem(sessionKey, 'true');
 
     // 2. Insert into post_views using authenticated client with viewer_id (without .select())
-    if (activeUserId) {
+    if (activeUserId && accessToken) {
       const { error } = await supabase
         .from('post_views')
         .insert({ post_id: id, viewer_id: activeUserId });

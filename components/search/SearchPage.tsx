@@ -14,6 +14,7 @@ export function SearchPage({
   suggestedUsers,
   followedUsers,
   toggleFollow,
+  openUserProfile,
   isDarkMode
 }: any) {
   return (
@@ -67,7 +68,10 @@ export function SearchPage({
                           isDarkMode ? 'bg-zinc-900 border-zinc-800' : 'bg-white border-zinc-200'
                         }`}
                       >
-                        <div className="flex items-center gap-3">
+                        <div
+                          onClick={() => openUserProfile && openUserProfile(p.id)}
+                          className="flex items-center gap-3 cursor-pointer hover:opacity-80 transition-opacity"
+                        >
                           <Image width={500} height={500} referrerPolicy="no-referrer" src={p.avatar_url || "https://www.gravatar.com/avatar/?d=mp"} alt={p.username} className="w-10 h-10 rounded-full object-cover border border-zinc-700" />
                           <div>
                             <div className="font-semibold text-sm">{p.full_name || p.username}</div>
@@ -202,7 +206,10 @@ export function SearchPage({
                     isDarkMode ? 'bg-zinc-900 border-zinc-800' : 'bg-white border-zinc-200'
                   }`}
                 >
-                  <div className="flex items-center gap-3">
+                  <div
+                    onClick={() => openUserProfile && openUserProfile(sUser.id)}
+                    className="flex items-center gap-3 cursor-pointer hover:opacity-80 transition-opacity"
+                  >
                     <Image width={500} height={500} referrerPolicy="no-referrer" src={sUser.avatar_url || "https://www.gravatar.com/avatar/?d=mp"} alt={sUser.username} className="w-10 h-10 rounded-full object-cover border border-zinc-700" />
                     <div>
                       <div className="font-semibold text-sm">{sUser.full_name || sUser.username}</div>

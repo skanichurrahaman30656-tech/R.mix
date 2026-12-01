@@ -102,6 +102,7 @@ export default function MainDashboardClient({
   const [posts, setPosts] = useState<any[]>([]);
   const [profilePosts, setProfilePosts] = useState<any[]>([]);
   const [profileLoading, setProfileLoading] = useState(false);
+  const activeProfileUidRef = useRef<string | null>(null);
   const postsRef = useRef(posts);
   useEffect(() => {
     postsRef.current = posts;
@@ -422,6 +423,7 @@ export default function MainDashboardClient({
   
   const fetchProfilePosts = async (targetUid: string) => {
     if (!targetUid) return;
+    activeProfileUidRef.current = targetUid;
     setProfileLoading(true);
     try {
       const { data, error } = await supabase
@@ -592,11 +594,15 @@ export default function MainDashboardClient({
       const mergedProfilePosts = [...formattedPosts, ...legacyRows].sort(
         (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
       );
-      setProfilePosts(mergedProfilePosts);
+      if (activeProfileUidRef.current === targetUid) {
+        setProfilePosts(mergedProfilePosts);
+      }
     } catch (err) {
       console.warn("Error fetching profile posts:", err);
     } finally {
-      setProfileLoading(false);
+      if (activeProfileUidRef.current === targetUid) {
+        setProfileLoading(false);
+      }
     }
   };
 
@@ -1119,7 +1125,11 @@ export default function MainDashboardClient({
   useEffect(() => {
     const checkUser = async () => {
       const { data: { session } } = await supabase.auth.getSession();
-      const currentUser = session?.user ?? null;
+      const rawUser = session?.user ?? null;
+      if (rawUser?.is_anonymous) {
+        await supabase.auth.signOut().catch(() => {});
+      }
+      const currentUser = rawUser && !rawUser.is_anonymous ? rawUser : null;
       setUser(currentUser);
       
       lastFetchedUserIdRef.current = null;
@@ -1163,14 +1173,21 @@ export default function MainDashboardClient({
       fetchFollowData(uid);
       fetchSuggestedUsers(uid);
       fetchNotifications(uid);
-      fetchProfilePosts(uid);
+      if (!initialProfileUserId) {
+        fetchProfilePosts(uid);
+      }
     };
     checkUser();
 
     const { data: { subscription } } = supabase.auth.onAuthStateChange(
       (_event, session) => {
         if (_event === 'INITIAL_SESSION' || _event === 'TOKEN_REFRESHED') return;
-        const currentUser = session?.user ?? null;
+        const rawUser = session?.user ?? null;
+        if (rawUser?.is_anonymous) {
+          supabase.auth.signOut().catch(() => {});
+          return;
+        }
+        const currentUser = rawUser ?? null;
         const nextUid = currentUser?.id ?? null;
         setUser(currentUser);
         if (lastFetchedUserIdRef.current === nextUid) return;
@@ -1187,7 +1204,9 @@ export default function MainDashboardClient({
           fetchFollowData(currentUser.id);
           fetchSuggestedUsers(currentUser.id);
           fetchNotifications(currentUser.id);
-          fetchProfilePosts(currentUser.id);
+          if (!initialProfileUserId) {
+            fetchProfilePosts(currentUser.id);
+          }
         } else {
           setProfile(null);
           setViewingProfileUser(null);
@@ -1845,6 +1864,7 @@ export default function MainDashboardClient({
             suggestedUsers={suggestedUsers}
             followedUsers={followedUsers}
             toggleFollow={toggleFollow}
+            openUserProfile={openUserProfile}
             isDarkMode={isDarkMode}
           />
         )}
@@ -1904,6 +1924,85 @@ export default function MainDashboardClient({
         {/* ==================== VIEW MODE 4: CREATOR PROFILE PAGE ==================== */}
         {viewMode === 'profile' && (() => {
           const isOwner = !viewingProfileUser || viewingProfileUser.id === user?.id;
+          if (isOwner && (!user || user.is_anonymous)) {
+            const creatorMap = new Map<string, any>();
+            posts.forEach((p: any) => {
+              if (p.user_id && !creatorMap.has(p.user_id)) {
+                creatorMap.set(p.user_id, {
+                  id: p.user_id,
+                  name: p.author || `user_${p.user_id.substring(0, 8)}`,
+                  handle: p.handle || '@creator',
+                  avatar: p.avatar || 'https://www.gravatar.com/avatar/?d=mp',
+                  videoCount: isVideoPostItem(p) ? 1 : 0,
+                  postCount: 1,
+                });
+              } else if (p.user_id && creatorMap.has(p.user_id)) {
+                const entry = creatorMap.get(p.user_id);
+                entry.postCount += 1;
+                if (isVideoPostItem(p)) entry.videoCount += 1;
+              }
+            });
+            const creators = Array.from(creatorMap.values());
+
+            return (
+              <div className="px-4 py-8 space-y-6">
+                <div className="p-6 rounded-2xl border border-zinc-800 bg-zinc-900/80 text-center space-y-4 shadow-xl">
+                  <div className="w-16 h-16 rounded-full bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center mx-auto text-indigo-400">
+                    <User className="w-8 h-8" />
+                  </div>
+                  <div className="space-y-1.5">
+                    <h2 className="text-lg font-bold text-white">Sign in to view your profile</h2>
+                    <p className="text-xs text-zinc-400 max-w-xs mx-auto leading-relaxed">
+                      Log in to your R.mix account to see your uploaded videos, reels, photos, and creator stats.
+                    </p>
+                  </div>
+                  <button
+                    onClick={() => router.push('/login')}
+                    className="px-6 py-2.5 rounded-full bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-sm shadow-lg transition-colors"
+                  >
+                    Sign In / Create Account
+                  </button>
+                </div>
+
+                {creators.length > 0 && (
+                  <div className="space-y-3">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-400 px-1">
+                      Creators on R.mix
+                    </h3>
+                    <div className="space-y-2">
+                      {creators.map((c) => (
+                        <div
+                          key={c.id}
+                          onClick={() => openUserProfile(c.id)}
+                          className="p-3 rounded-xl border border-zinc-800 bg-zinc-900/60 hover:bg-zinc-900 flex items-center justify-between cursor-pointer transition-colors"
+                        >
+                          <div className="flex items-center gap-3">
+                            <Image
+                              width={100}
+                              height={100}
+                              referrerPolicy="no-referrer"
+                              src={c.avatar}
+                              alt={c.name}
+                              className="w-10 h-10 rounded-full object-cover border border-zinc-700"
+                            />
+                            <div>
+                              <div className="font-semibold text-sm text-white">{c.name}</div>
+                              <div className="text-xs text-indigo-400">{c.handle}</div>
+                            </div>
+                          </div>
+                          <span className="text-xs font-semibold text-zinc-400 flex items-center gap-1">
+                            <Video className="w-3.5 h-3.5 text-indigo-400" />
+                            <span>View Profile</span>
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          }
+
           const displayProf = isOwner ? profile : viewingProfileUser;
           const targetOwnerId = displayProf?.id || (isOwner ? user?.id : null);
           const feedMatchingUserPosts = targetOwnerId ? posts.filter(p => p.user_id === targetOwnerId) : [];
