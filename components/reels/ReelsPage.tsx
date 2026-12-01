@@ -34,6 +34,11 @@ export function ReelsPage({
 }: any) {
   const scrollContainerRef = React.useRef<HTMLDivElement>(null);
   const [hasScrolledReels, setHasScrolledReels] = React.useState(false);
+  const [unlockedSlotNumber, setUnlockedSlotNumber] = React.useState(0);
+
+  const handleSlotVisible = React.useCallback((slotNum: number) => {
+    setUnlockedSlotNumber((prev) => (slotNum > prev ? slotNum : prev));
+  }, []);
 
   return (
     <div
@@ -86,15 +91,18 @@ export function ReelsPage({
             handleEditPost={handleEditPost}
             setCreateMode={setCreateMode}
             setShowCreatePost={setShowCreatePost}
+            adsEnabled={Boolean(adsEnabled) && hasScrolledReels && unlockedSlotNumber >= 1}
+            bannerTriggerKey={unlockedSlotNumber || 1}
             />
             {(index + 1) % 3 === 0 && (
-              <div className="w-full h-full min-h-[calc(100vh-3.5rem-4rem)] flex flex-col items-center justify-center snap-start snap-always relative bg-zinc-950 border-b border-zinc-900 px-4">
+              <div className="w-full h-full min-h-[calc(100vh-3.5rem-4rem)] flex flex-col snap-start snap-always relative py-2">
                 <MonetagAdSlot
                   placement="reels"
                   slotNumber={Math.floor((index + 1) / 3)}
                   adsEnabled={Boolean(adsEnabled) && hasScrolledReels}
                   isDarkMode={true}
                   rootRef={scrollContainerRef}
+                  onSlotVisible={handleSlotVisible}
                 />
               </div>
             )}

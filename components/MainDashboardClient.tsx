@@ -167,9 +167,7 @@ export default function MainDashboardClient({
   const [viewMode, setViewMode] = useState<'feed' | 'reels' | 'profile' | 'settings' | 'search' | 'live'>(initialViewMode);
   useEffect(() => {
     window.scrollTo(0, 0);
-    if (viewMode !== 'feed' && viewMode !== 'reels') {
-      cleanupMonetagAds();
-    }
+    cleanupMonetagAds();
   }, [viewMode]);
   useEffect(() => {
     if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
@@ -1625,7 +1623,7 @@ export default function MainDashboardClient({
   const growthTips = getGrowthTips();
 
   return (
-    <div className={`min-h-screen font-sans pb-20 transition-colors duration-200 ${isDarkMode ? 'bg-zinc-950 text-zinc-50' : 'bg-zinc-100 text-zinc-900'}`}>
+    <div id="rmix-app-root" className={`min-h-screen font-sans pb-20 transition-colors duration-200 ${isDarkMode ? 'bg-zinc-950 text-zinc-50' : 'bg-zinc-100 text-zinc-900'}`}>
       
       {/* R.mix Intro Animation Splash Screen */}
       {showIntro && (

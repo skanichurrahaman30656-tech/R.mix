@@ -5,6 +5,7 @@ import Image from 'next/image';
 import { supabase } from '../../lib/supabase';
 import { trackView } from '../../lib/analytics';
 import { trackEngagementEvent } from '../../lib/recommendations';
+import { ReelsProfileBannerAd } from '../shared/MonetagAdSlot';
 import { 
   VolumeX, Volume2, Music, Heart, MessageCircle, Share2, Bookmark, Eye, 
   Play, Pause, RotateCcw, RotateCw, Settings, MoreVertical, MoreHorizontal, Download, 
@@ -32,7 +33,9 @@ export function ReelCardItem({
   submitComment,
   handleDeletePost,
   setCreateMode,
-  setShowCreatePost
+  setShowCreatePost,
+  adsEnabled = false,
+  bannerTriggerKey = 1
 }: any) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const cardRef = useRef<HTMLDivElement>(null);
@@ -612,6 +615,11 @@ export function ReelCardItem({
       {/* Left Bottom Details Overlay: Creator Information */}
       {!isClearMode && (
         <div className="relative z-20 space-y-2.5 max-w-[76%] pointer-events-auto">
+        <ReelsProfileBannerAd
+          isActive={isActive && isInViewport}
+          adsEnabled={Boolean(adsEnabled)}
+          triggerKey={bannerTriggerKey}
+        />
 
         <div className="flex items-center gap-3">
           {/* User Profile Photo */}
